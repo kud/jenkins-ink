@@ -22,14 +22,21 @@ import {
   emptyLogAppendState,
   findMatchingLines,
   firstLineOfLevel,
+  lineRows,
   processLog,
-  renderLogLine,
-  toVisualLines,
   type LogAppendState,
   type LogLine,
 } from "./lib/log-format.js"
+import {
+  clampPosition,
+  lastPosition,
+  movePosition,
+  rowsFrom,
+  type LogPosition,
+  type LogRows,
+} from "./lib/log-window.js"
 import { Overlay, StatusBar } from "./components/chrome.js"
-import { FilterBar, Panel, useFilterMode } from "@kud/ink-ui"
+import { FilterBar, Panel, Spinner, useFilterMode } from "@kud/ink-ui"
 import { BuildInfo } from "./components/build-info.js"
 import { BuildList } from "./components/build-list.js"
 import { JobList } from "./components/job-list.js"
@@ -59,6 +66,7 @@ type Mode = null | "logSearch" | "jobLimit"
 type OverlayKind =
   null | "help" | "artifacts" | "actions" | "statusFilter" | "stages"
 type StageLevel = "stages" | "steps" | "log"
+type Request = "jobs" | "builds" | "log" | "detail"
 
 interface ActionItem {
   key: "abort" | "trigger" | "web" | "artifacts" | "stages"
@@ -76,6 +84,7 @@ const BUILD_STATUSES = [
   "RUNNING",
 ] as const
 const AUTO_REFRESH_MS = 10000
+const NO_BUILDS: JenkinsBuild[] = []
 
 const clamp = (v: number, lo: number, hi: number) =>
   Math.max(lo, Math.min(hi, v))
@@ -107,6 +116,18 @@ const ListFilterBar = (props: ComponentProps<typeof FilterBar>) =>
     </Box>
   )
 
+// An overlay covers the status bar, so it carries the status line itself.
+const OverlayStatus = ({ status, busy }: { status: string; busy: boolean }) => (
+  <Box>
+    {busy ? (
+      <Box flexShrink={0} marginRight={1}>
+        <Spinner />
+      </Box>
+    ) : null}
+    <Text wrap="truncate">{status}</Text>
+  </Box>
+)
+
 export const JenkinsBody = ({
   client,
   jobSearchLimit,
@@ -133,14 +154,6 @@ export const JenkinsBody = ({
   const logContentWidth = Math.max(10, rightWidth - 2) // inside the log panel border
   const logRows = Math.max(1, bodyHeight - metadataHeight - 3) // 2 border + 1 title
   const listRows = Math.max(1, bodyHeight - 3)
-  const logRowsRef = useRef(logRows)
-  logRowsRef.current = logRows
-  // Where "the latest line" lives: top (0) when descending, bottom otherwise.
-  const logDescendingRef = useRef(true)
-  const scrollToLatest = (logicalLineCount: number) =>
-    logDescendingRef.current
-      ? 0
-      : Math.max(0, logicalLineCount - logRowsRef.current)
 
   // ---- data state ----------------------------------------------------------
   const [jobs, setJobs] = useState<JenkinsJob[]>(
@@ -151,7 +164,12 @@ export const JenkinsBody = ({
   const [jobSel, setJobSel] = useState(0)
   const [foldersOnly, setFoldersOnly] = useState(false)
 
-  const [builds, setBuilds] = useState<JenkinsBuild[]>([])
+  // Kept with the job they were loaded for: while another job's builds are on
+  // their way the list is empty instead of showing the previous job's.
+  const [loaded, setLoaded] = useState<{
+    job: string | null
+    builds: JenkinsBuild[]
+  }>({ job: null, builds: NO_BUILDS })
   const [buildSel, setBuildSel] = useState(0)
   // Multi-select status filter (all shown by default); builds always newest-first.
   const [statuses, setStatuses] = useState<Set<string>>(
@@ -160,10 +178,11 @@ export const JenkinsBody = ({
   const [statusSel, setStatusSel] = useState(0)
   // Log order: descending = newest line at the top (default).
   const [logDescending, setLogDescending] = useState(true)
-  logDescendingRef.current = logDescending
 
   const [logLines, setLogLines] = useState<LogLine[]>([])
-  const [logScroll, setLogScroll] = useState(0)
+  // The line at the top of the pane, by its place in the log rather than on
+  // screen. Null keeps to the latest line.
+  const [logTop, setLogTop] = useState<LogPosition | null>(null)
   const [showLineNumbers, setShowLineNumbers] = useState(true)
   // Wrap is ON by default: it pre-segments log lines to the pane width before
   // Ink renders, which avoids Ink's runtime truncate (unreliable with wide/emoji
@@ -193,6 +212,18 @@ export const JenkinsBody = ({
   const [stepLog, setStepLog] = useState("")
   const [stepLogScroll, setStepLogScroll] = useState(0)
   const [status, setStatus] = useState("Initializing…")
+  const [pending, setPending] = useState<ReadonlySet<Request>>(new Set())
+  const mark = useCallback(
+    (request: Request, inFlight: boolean) =>
+      setPending((prev) => {
+        if (prev.has(request) === inFlight) return prev
+        const next = new Set(prev)
+        if (inFlight) next.add(request)
+        else next.delete(request)
+        return next
+      }),
+    [],
+  )
   const [confirm, setConfirm] = useState<{
     action: "stop" | "trigger"
     n?: number
@@ -258,6 +289,14 @@ export const JenkinsBody = ({
     return list
   }, [jobs, jobFilter.term, foldersOnly])
 
+  const currentJob =
+    singleJobMode && jobsFilter
+      ? jobsFilter[0]
+      : (filteredJobs[jobSel]?.name ?? null)
+  const currentJobObj = singleJobMode ? null : (filteredJobs[jobSel] ?? null)
+  const builds = loaded.job === currentJob ? loaded.builds : NO_BUILDS
+  const awaitingBuilds = currentJob !== null && loaded.job !== currentJob
+
   const filteredBuilds = useMemo(() => {
     // Always newest-first; filter by the selected status set (states outside the
     // known list are always shown so nothing silently disappears).
@@ -276,11 +315,6 @@ export const JenkinsBody = ({
     )
   }, [builds, statuses, buildFilter.term])
 
-  const currentJob =
-    singleJobMode && jobsFilter
-      ? jobsFilter[0]
-      : (filteredJobs[jobSel]?.name ?? null)
-  const currentJobObj = singleJobMode ? null : (filteredJobs[jobSel] ?? null)
   const selectedBuild = filteredBuilds[buildSel] ?? null
   const selectedBuildNumber = selectedBuild?.number ?? null
 
@@ -292,64 +326,60 @@ export const JenkinsBody = ({
     if (buildSel >= filteredBuilds.length) setBuildSel(0)
   }, [filteredBuilds.length, buildSel])
 
-  // Visual log model: each logical line becomes one row (wrap off) or several
-  // wrapped rows (wrap on). Windowing/scroll operates on visual rows, so
-  // maxLogScroll and every jump stay correct regardless of wrap.
-  //
-  // Per-line render+wrap is cached by LogLine identity so live-follow only pays
-  // for newly-appended lines (LogLine objects are stable once created), instead
-  // of re-chalk-formatting and re-wrapping the whole buffer every tick. The
-  // cache is invalidated wholesale when a display toggle changes (rare).
-  const logGutter = showLineNumbers ? 7 : 0
-  const visualCacheRef = useRef<{ key: string; map: Map<LogLine, string[]> }>({
+  // Log display: a line takes one row (wrap off) or several (wrap on). Only the
+  // lines on screen are rendered: highlighting and wrapping a whole 50k-line log
+  // holds the event loop, and so every key, for seconds. Rows are cached by
+  // LogLine identity, and dropped when a display toggle changes.
+  const rowCacheRef = useRef<{ key: string; map: Map<LogLine, string[]> }>({
     key: "",
     map: new Map(),
   })
-  const visualLog = useMemo(() => {
-    const key = `${wrap}|${logContentWidth}|${showLineNumbers}|${logSearchApplied}|${bookmarks.join(",")}`
-    if (visualCacheRef.current.key !== key) {
-      visualCacheRef.current = { key, map: new Map() }
-    }
-    const cache = visualCacheRef.current.map
-    const out: string[] = []
-    // Descending = newest line at the top: iterate lines in reverse, but keep
-    // each line's own wrapped segments in reading order.
-    const ordered = logDescending ? logLines.slice().reverse() : logLines
-    for (const l of ordered) {
-      let segs = cache.get(l)
-      if (!segs) {
-        const rendered = renderLogLine(l, {
-          showLineNumbers,
-          bookmarked: bookmarks.includes(l.number - 1),
-          searchQuery: logSearchApplied || null,
-        })
-        segs = wrap
-          ? toVisualLines([rendered], logContentWidth, logGutter)
-          : [rendered]
-        cache.set(l, segs)
-      }
-      for (const s of segs) out.push(s)
-    }
-    return out
-  }, [
-    logLines,
-    showLineNumbers,
-    bookmarks,
-    logSearchApplied,
-    wrap,
-    logContentWidth,
-    logGutter,
-    logDescending,
-  ])
+  const rowCacheKey = `${wrap}|${logContentWidth}|${showLineNumbers}|${logSearchApplied}|${bookmarks.join(",")}`
+  if (rowCacheRef.current.key !== rowCacheKey)
+    rowCacheRef.current = { key: rowCacheKey, map: new Map() }
 
-  const maxLogScroll = Math.max(0, visualLog.length - logRows)
-  useEffect(() => {
-    setLogScroll((s) => clamp(s, 0, maxLogScroll))
-  }, [maxLogScroll])
+  // Descending = newest line at the top, each line's own rows in reading order.
+  // The same sum maps a display index to a log index and back.
+  const toLogLine = (line: number) =>
+    logDescending ? logLines.length - 1 - line : line
+  const logRowsModel: LogRows = {
+    count: logLines.length,
+    rowsAt: (index) => {
+      const line = logLines[toLogLine(index)]
+      const cached = rowCacheRef.current.map.get(line)
+      if (cached) return cached
+      const rows = lineRows(line, {
+        width: logContentWidth,
+        wrap,
+        showLineNumbers,
+        bookmarked: bookmarks.includes(line.number - 1),
+        searchQuery: logSearchApplied || null,
+      })
+      rowCacheRef.current.map.set(line, rows)
+      return rows
+    },
+  }
+  const latestPosition = (): LogPosition =>
+    logDescending ? { line: 0, row: 0 } : lastPosition(logRowsModel, logRows)
+  const toDisplay = (top: LogPosition | null): LogPosition =>
+    top === null
+      ? latestPosition()
+      : clampPosition(logRowsModel, logRows, {
+          line: toLogLine(top.line),
+          row: top.row,
+        })
+  const toLogTop = (position: LogPosition): LogPosition | null => {
+    const latest = latestPosition()
+    return position.line === latest.line && position.row === latest.row
+      ? null
+      : { line: toLogLine(position.line), row: position.row }
+  }
+  const logPosition = toDisplay(logTop)
 
   // ---- load jobs -----------------------------------------------------------
   const loadJobs = useCallback(async () => {
     if (singleJobMode) return
+    mark("jobs", true)
     setStatus("Loading jobs…")
     try {
       if (jobsFilter && jobsFilter.length) {
@@ -363,8 +393,10 @@ export const JenkinsBody = ({
       setStatus("Jobs loaded")
     } catch (e) {
       setStatus(`Job load error: ${(e as Error).message}`)
+    } finally {
+      mark("jobs", false)
     }
-  }, [client, jobsFilter, singleJobMode])
+  }, [client, jobsFilter, singleJobMode, mark])
 
   useEffect(() => {
     void loadJobs()
@@ -388,20 +420,26 @@ export const JenkinsBody = ({
 
   // ---- load builds when the current job changes ---------------------------
   useEffect(() => {
-    if (!currentJob) return
+    if (!currentJob) {
+      mark("builds", false)
+      return
+    }
     if (currentJobObj?.error) {
-      setBuilds([])
+      mark("builds", false)
+      setLoaded({ job: currentJob, builds: NO_BUILDS })
       setLogLines([])
       setStatus(chalk.red(`Job error: ${currentJobObj.error}`))
       return
     }
     let cancelled = false
+    mark("builds", true)
     setStatus(`Loading builds for ${currentJob}…`)
     client
       .listBuilds(currentJob, buildsLimit)
       .then((bs) => {
         if (cancelled) return
-        setBuilds(bs)
+        mark("builds", false)
+        setLoaded({ job: currentJob, builds: bs })
         setBuildSel(0)
         setStatus(
           bs.length
@@ -411,18 +449,20 @@ export const JenkinsBody = ({
       })
       .catch((e) => {
         if (!cancelled) {
-          setBuilds([])
+          mark("builds", false)
+          setLoaded({ job: currentJob, builds: NO_BUILDS })
           setStatus(chalk.red(`Build load error: ${e.message}`))
         }
       })
     return () => {
       cancelled = true
     }
-  }, [client, currentJob, currentJobObj?.error, buildsLimit, tick])
+  }, [client, currentJob, currentJobObj?.error, buildsLimit, tick, mark])
 
   // ---- load / follow logs when the selected build changes -----------------
   useEffect(() => {
     if (!currentJob || selectedBuildNumber == null) {
+      mark("log", false)
       setLogLines([])
       return
     }
@@ -431,15 +471,10 @@ export const JenkinsBody = ({
     abortRef.current = ac
     rawRef.current = ""
     setLogLines([])
-    setLogScroll(0)
+    setLogTop(null)
+    mark("log", true)
     let cancelled = false
     const building = selectedBuild?.building === true
-
-    const applyRaw = (toLatest: boolean) => {
-      const lines = processLog(rawRef.current)
-      setLogLines(lines)
-      if (toLatest) setLogScroll(scrollToLatest(lines.length))
-    }
 
     const runFollow = async () => {
       setStatus(chalk.cyan(`Following build #${selectedBuildNumber}…`))
@@ -449,26 +484,27 @@ export const JenkinsBody = ({
           currentJob,
           selectedBuildNumber,
           (chunk) => {
+            mark("log", false)
             rawRef.current += chunk // kept for the final reconcile + log search
             // Process only the new chunk, append its complete lines — O(chunk),
             // not O(whole buffer), so following a long build stays linear.
             const { lines, state } = appendToLog(chunk, appendState)
             appendState = state
-            if (lines.length) {
-              setLogLines((prev) => [...prev, ...lines])
-              setLogScroll(scrollToLatest(appendState.nextNumber - 1))
-            }
+            if (lines.length) setLogLines((prev) => [...prev, ...lines])
           },
           2000,
           { signal: ac.signal },
         )
         if (!ac.signal.aborted) {
-          applyRaw(true) // final reconcile: flush the pending partial line & normalise
+          mark("log", false)
+          // Final reconcile: flush the pending partial line & normalise.
+          setLogLines(processLog(rawRef.current))
           setStatus(chalk.green(`Build #${selectedBuildNumber} complete`))
         }
       } catch (e) {
-        if ((e as Error).name !== "AbortError")
-          setStatus(chalk.red(`Follow error: ${(e as Error).message}`))
+        if (ac.signal.aborted) return
+        mark("log", false)
+        setStatus(chalk.red(`Follow error: ${(e as Error).message}`))
       }
     }
 
@@ -489,14 +525,15 @@ export const JenkinsBody = ({
             setFollow(true) // re-runs this effect in follow mode
             return
           }
+          mark("log", false)
           setLogLines([])
           setStatus(chalk.gray("No console output"))
           return
         }
+        mark("log", false)
         rawRef.current = text
         const lines = processLog(text)
         setLogLines(lines)
-        setLogScroll(scrollToLatest(lines.length))
         const errors = lines.filter(
           (l) => l.level === "ERROR" || l.level === "FATAL",
         ).length
@@ -510,6 +547,7 @@ export const JenkinsBody = ({
         )
       } catch (e) {
         if (!cancelled) {
+          mark("log", false)
           setLogLines([])
           setStatus(chalk.red(`Log error: ${(e as Error).message}`))
         }
@@ -532,20 +570,24 @@ export const JenkinsBody = ({
 
   // ---- log navigation helpers ---------------------------------------------
   const scrollLog = (delta: number) =>
-    setLogScroll((s) => clamp(s + delta, 0, maxLogScroll))
+    setLogTop((top) =>
+      toLogTop(movePosition(logRowsModel, logRows, toDisplay(top), delta)),
+    )
+  const topLine = toLogLine(logPosition.line)
+  const jumpToLine = (line: number) => setLogTop({ line, row: 0 })
 
   const jumpToLevel = (level: string) => {
-    const idx = firstLineOfLevel(logLines, level, logScroll + 1)
+    const idx = firstLineOfLevel(logLines, level, (logTop?.line ?? topLine) + 1)
     if (idx < 0) {
       setStatus(chalk.yellow(`No ${level} lines`))
       return
     }
-    setLogScroll(clamp(idx, 0, maxLogScroll))
+    jumpToLine(idx)
     setStatus(chalk.green(`Jumped to ${level} @ line ${idx + 1}`))
   }
 
   const toggleBookmark = () => {
-    const line = logScroll // bookmark the top visible line
+    const line = topLine // bookmark the top visible line
     setBookmarks((bm) =>
       bm.includes(line)
         ? bm.filter((x) => x !== line)
@@ -559,8 +601,9 @@ export const JenkinsBody = ({
       setStatus(chalk.yellow("No bookmarks — press m to add one"))
       return
     }
-    const next = bookmarks.find((b) => b > logScroll) ?? bookmarks[0]
-    setLogScroll(clamp(next, 0, maxLogScroll))
+    const next =
+      bookmarks.find((b) => b > (logTop?.line ?? topLine)) ?? bookmarks[0]
+    jumpToLine(next)
     setStatus(
       chalk.green(
         `Bookmark ${bookmarks.indexOf(next) + 1}/${bookmarks.length} @ line ${next + 1}`,
@@ -578,7 +621,7 @@ export const JenkinsBody = ({
           ? 0
           : i
     setLogMatchIdx(wrapped)
-    setLogScroll(clamp(logMatches[wrapped], 0, maxLogScroll))
+    jumpToLine(logMatches[wrapped])
     setStatus(chalk.green(`Match ${wrapped + 1}/${logMatches.length}`))
   }
 
@@ -599,23 +642,61 @@ export const JenkinsBody = ({
     }
   }
 
+  // Where the user is now, for a late answer to compare with where they were
+  // when they asked: one that no longer matches is dropped, not shown.
+  const view = {
+    build: `${currentJob}#${selectedBuildNumber}`,
+    free: overlay === null && mode === null && confirm === null,
+    stage: overlay === "stages" ? `${stageLevel}:${stageSel}` : null,
+    step: overlay === "stages" ? `${stageLevel}:${stageSel}:${stepSel}` : null,
+  }
+  const viewRef = useRef(view)
+  viewRef.current = view
+  const detailRef = useRef(0)
+
+  const fetchDetail = async <T,>(
+    loading: string,
+    failure: string,
+    load: () => Promise<T>,
+    stillWanted: () => boolean,
+    show: (result: T) => void,
+  ) => {
+    const id = ++detailRef.current
+    const { build } = viewRef.current
+    const current = () =>
+      detailRef.current === id &&
+      viewRef.current.build === build &&
+      stillWanted()
+    mark("detail", true)
+    setStatus(loading)
+    try {
+      const result = await load()
+      if (current()) show(result)
+    } catch (e) {
+      if (current()) setStatus(chalk.red(`${failure}: ${(e as Error).message}`))
+    } finally {
+      if (detailRef.current === id) mark("detail", false)
+    }
+  }
+
   const openArtifacts = async () => {
     if (!currentJob || !selectedBuild) {
       setStatus("No build selected")
       return
     }
-    setStatus("Loading artifacts…")
-    try {
-      const { artifacts: list } = await client.getArtifacts(
-        currentJob,
-        selectedBuild.number,
-      )
-      setArtifacts(list)
-      setArtifactSel(0)
-      setOverlay("artifacts")
-    } catch (e) {
-      setStatus(chalk.red(`Artifact error: ${(e as Error).message}`))
-    }
+    const { number } = selectedBuild
+    await fetchDetail(
+      "Loading artifacts…",
+      "Artifact error",
+      () => client.getArtifacts(currentJob, number),
+      () => viewRef.current.free,
+      ({ artifacts: list }) => {
+        setArtifacts(list)
+        setArtifactSel(0)
+        setOverlay("artifacts")
+        setStatus("Artifacts loaded")
+      },
+    )
   }
 
   // Stage drill-down loaders. Fetch on demand (on Enter), not on selection, so
@@ -625,53 +706,53 @@ export const JenkinsBody = ({
       setStatus("No build selected")
       return
     }
-    setStatus("Loading stages…")
-    try {
-      const data = await client.getPipelineStages(
-        currentJob,
-        selectedBuildNumber,
-      )
-      setPipelineStages(data)
-      setStageSel(0)
-      setStageLevel("stages")
-      setOverlay("stages")
-    } catch (e) {
-      setStatus(chalk.red(`Stages error: ${(e as Error).message}`))
-    }
+    await fetchDetail(
+      "Loading stages…",
+      "Stages error",
+      () => client.getPipelineStages(currentJob, selectedBuildNumber),
+      () => viewRef.current.free,
+      (data) => {
+        setPipelineStages(data)
+        setStageSel(0)
+        setStageLevel("stages")
+        setOverlay("stages")
+        setStatus("Stages loaded")
+      },
+    )
   }
 
   const openSteps = async (stage: any) => {
     if (!currentJob || selectedBuildNumber == null || !stage?.id) return
-    setStatus(`Loading steps for ${stage.name}…`)
-    try {
-      const data = await client.getStageSteps(
-        currentJob,
-        selectedBuildNumber,
-        stage.id,
-      )
-      setStageSteps(data?.stageFlowNodes ?? [])
-      setStepSel(0)
-      setStageLevel("steps")
-    } catch (e) {
-      setStatus(chalk.red(`Steps error: ${(e as Error).message}`))
-    }
+    const asked = viewRef.current.stage
+    await fetchDetail(
+      `Loading steps for ${stage.name}…`,
+      "Steps error",
+      () => client.getStageSteps(currentJob, selectedBuildNumber, stage.id),
+      () => viewRef.current.stage === asked,
+      (data) => {
+        setStageSteps(data?.stageFlowNodes ?? [])
+        setStepSel(0)
+        setStageLevel("steps")
+        setStatus("Steps loaded")
+      },
+    )
   }
 
   const openStepLog = async (step: any) => {
     if (!currentJob || selectedBuildNumber == null || !step?.id) return
-    setStatus(`Loading log for ${step.name}…`)
-    try {
-      const text = await client.getStepLog(
-        currentJob,
-        selectedBuildNumber,
-        step.id,
-      )
-      setStepLog(text || "(no log for this step)")
-      setStepLogScroll(0)
-      setStageLevel("log")
-    } catch (e) {
-      setStatus(chalk.red(`Step log error: ${(e as Error).message}`))
-    }
+    const asked = viewRef.current.step
+    await fetchDetail(
+      `Loading log for ${step.name}…`,
+      "Step log error",
+      () => client.getStepLog(currentJob, selectedBuildNumber, step.id),
+      () => viewRef.current.step === asked,
+      (text) => {
+        setStepLog(text || "(no log for this step)")
+        setStepLogScroll(0)
+        setStageLevel("log")
+        setStatus("Step log loaded")
+      },
+    )
   }
 
   const downloadArtifact = async () => {
@@ -710,7 +791,7 @@ export const JenkinsBody = ({
       const m = findMatchingLines(logLines, draft)
       setLogMatches(m)
       setLogMatchIdx(m.length ? 0 : -1)
-      if (m.length) setLogScroll(clamp(m[0], 0, maxLogScroll))
+      if (m.length) jumpToLine(m[0])
       setStatus(
         m.length
           ? chalk.green(`${m.length} matches — n/N to navigate`)
@@ -983,7 +1064,7 @@ export const JenkinsBody = ({
     if (input === "S") {
       // Flip log order (newest-at-top ↔ oldest-at-top) and jump to the top.
       setLogDescending((v) => !v)
-      setLogScroll(0)
+      setLogTop(logDescending ? { line: 0, row: 0 } : null)
       setStatus(
         `Log order: ${!logDescending ? "newest first" : "oldest first"}`,
       )
@@ -1063,8 +1144,9 @@ export const JenkinsBody = ({
 
     // ---- focus-specific ----
     if (focus === "logs") {
-      if (input === "g") return setLogScroll(0)
-      if (input === "G") return setLogScroll(maxLogScroll)
+      if (input === "g") return setLogTop(toLogTop({ line: 0, row: 0 }))
+      if (input === "G")
+        return setLogTop(toLogTop(lastPosition(logRowsModel, logRows)))
       if (input === "e") return jumpToLevel("ERROR")
       if (input === "W") return jumpToLevel("WARN")
       if (input === "i") return jumpToLevel("INFO")
@@ -1084,7 +1166,7 @@ export const JenkinsBody = ({
   })
 
   // ---- render helpers ------------------------------------------------------
-  const visibleLog = visualLog.slice(logScroll, logScroll + logRows)
+  const visibleLog = rowsFrom(logRowsModel, logRows, logPosition)
 
   // Footer: context on the left, live state chips + hints right-aligned.
   const footer = (() => {
@@ -1254,7 +1336,7 @@ export const JenkinsBody = ({
             </Text>
           ))
         )}
-        <Text> </Text>
+        <OverlayStatus status={status} busy={pending.has("detail")} />
         <Text color="gray">↑/↓ move · Enter download · a/Esc close</Text>
       </Box>
     )
@@ -1289,7 +1371,7 @@ export const JenkinsBody = ({
           selected={stageLevel === "steps" ? stepSel : stageSel}
           rows={innerRows}
         />
-        <Text> </Text>
+        <OverlayStatus status={status} busy={pending.has("detail")} />
         <Text color="gray">{hint}</Text>
       </Overlay>
     )
@@ -1370,7 +1452,7 @@ export const JenkinsBody = ({
               jobs={filteredJobs}
               selected={jobSel}
               rows={listRows - (jobFilter.active ? 1 : 0)}
-              emptyText="Loading jobs…"
+              emptyText={pending.has("jobs") ? "Loading jobs…" : "No jobs"}
             />
           </Panel>
         )}
@@ -1390,7 +1472,13 @@ export const JenkinsBody = ({
             builds={filteredBuilds}
             selected={buildSel}
             rows={listRows - (buildFilter.active ? 1 : 0)}
-            emptyText="Select a job"
+            emptyText={
+              awaitingBuilds
+                ? "Loading builds…"
+                : currentJob
+                  ? "No builds"
+                  : "Select a job"
+            }
           />
         </Panel>
         <Box flexDirection="column" width={rightWidth} height={bodyHeight}>
@@ -1415,14 +1503,25 @@ export const JenkinsBody = ({
             height={Math.max(3, bodyHeight - metadataHeight)}
           >
             {logLines.length === 0 ? (
-              <Text color="gray">No logs — select a build</Text>
+              awaitingBuilds || pending.has("log") ? (
+                <Spinner label="Loading logs…" />
+              ) : (
+                <Text color="gray">
+                  {selectedBuild ? "No logs" : "No logs — select a build"}
+                </Text>
+              )
             ) : (
               <LogView lines={visibleLog} width={logContentWidth} />
             )}
           </Panel>
         </Box>
       </Box>
-      <StatusBar left={footer.left} right={footer.right} width={cols} />
+      <StatusBar
+        left={footer.left}
+        right={footer.right}
+        width={cols}
+        busy={pending.size > 0}
+      />
     </Box>
   )
 }

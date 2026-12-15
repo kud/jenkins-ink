@@ -85,6 +85,12 @@ export interface RenderLineOpts {
   searchQuery?: string | null
 }
 
+const lineGutter = (line: LogLine, bookmarked: boolean): string => {
+  const num = chalk.gray(String(line.number).padStart(4, " "))
+  const mark = bookmarked ? chalk.yellow("◆ ") : "  " // single-width marker
+  return `${num}${mark} `
+}
+
 // Produce the final chalk-formatted string for one visible log line, including
 // the optional line-number gutter and bookmark marker.
 export const renderLogLine = (line: LogLine, opts: RenderLineOpts): string => {
@@ -95,9 +101,7 @@ export const renderLogLine = (line: LogLine, opts: RenderLineOpts): string => {
       : formatLogsChunk(line.raw),
   )
   if (!opts.showLineNumbers) return body || " "
-  const num = chalk.gray(String(line.number).padStart(4, " "))
-  const mark = opts.bookmarked ? chalk.yellow("◆ ") : "  " // single-width marker
-  return `${num}${mark} ${body}`
+  return lineGutter(line, opts.bookmarked) + body
 }
 
 // Incremental processing for live-follow: process only the newly-arrived chunk
@@ -134,6 +138,42 @@ export const appendToLog = (
     .split("\n")
     .map((raw) => ({ number: n++, raw, level: extractLogLevel(raw) }))
   return { lines, state: { pending, nextNumber: n } }
+}
+
+// Several highlighting patterns backtrack over runs of digits or slashes, so
+// their cost grows with the square of the line: 20k characters takes ~0.2s and
+// 200k ~17s. Past this length a line is cut into plain rows instead.
+export const MAX_HIGHLIGHT_LENGTH = 4000
+
+export interface LineRowsOpts extends RenderLineOpts {
+  width: number
+  wrap: boolean
+}
+
+// The terminal rows one log line takes in a pane `width` cells wide.
+export const lineRows = (line: LogLine, opts: LineRowsOpts): string[] => {
+  const gutter = opts.showLineNumbers ? 7 : 0
+  if (line.raw.length <= MAX_HIGHLIGHT_LENGTH) {
+    const rendered = renderLogLine(line, opts)
+    return opts.wrap
+      ? toVisualLines([rendered], opts.width, gutter)
+      : [rendered]
+  }
+  const textWidth = Math.max(1, opts.width - gutter)
+  const raw = line.raw.replace(/\t/g, " ")
+  const text = opts.wrap ? raw : raw.slice(0, textWidth)
+  const [blank, first] = opts.showLineNumbers
+    ? [" ".repeat(gutter), lineGutter(line, opts.bookmarked)]
+    : ["", ""]
+  const rows: string[] = []
+  for (let at = 0; at < text.length; at += textWidth) {
+    const piece = text.slice(at, at + textWidth)
+    rows.push(
+      (at === 0 ? first : blank) +
+        highlightMatches(piece, opts.searchQuery ?? ""),
+    )
+  }
+  return rows
 }
 
 // Wrap already-rendered (ANSI-coloured) lines to `width`, flattening each into
