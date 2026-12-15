@@ -67,7 +67,7 @@ type Mode = null | "logSearch" | "jobLimit"
 type OverlayKind =
   null | "help" | "artifacts" | "actions" | "statusFilter" | "stages"
 type StageLevel = "stages" | "steps" | "log"
-type Request = "jobs" | "builds" | "log" | "detail"
+type Request = "jobs" | "builds" | "log" | "detail" | "refresh"
 
 interface ActionItem {
   key: "abort" | "trigger" | "web" | "artifacts" | "stages"
@@ -117,6 +117,20 @@ const webPath = (job: string, build: JenkinsBuild | null): string => {
     .slice(0, -1) // the build number
     .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
     .join("/")
+}
+
+// A refresh may miss a build whose own request failed, or push the selected
+// one past the limit: neither should make it vanish from under the cursor.
+const mergeBuilds = (
+  previous: JenkinsBuild[],
+  next: JenkinsBuild[],
+  limit: number,
+  selected: number | null,
+): JenkinsBuild[] => {
+  const answered = new Set(next.map((b) => b.number))
+  return [...next, ...previous.filter((b) => !answered.has(b.number))]
+    .sort((a, b) => b.number - a.number)
+    .filter((b, i) => i < limit || b.number === selected)
 }
 
 const buildState = (b: JenkinsBuild) =>
@@ -191,8 +205,8 @@ export const JenkinsBody = ({
       ? [{ name: jobsFilter[0], fullName: jobsFilter[0] }]
       : [],
   )
-  // Names the job, not its row, so a refresh cannot move the selection to
-  // another one. Null is the first row.
+  // Selections name the item, not its row, so a refresh cannot move them. Null
+  // is the first row.
   const [jobKey, setJobKey] = useState<string | null>(null)
   const [foldersOnly, setFoldersOnly] = useState(false)
 
@@ -202,7 +216,7 @@ export const JenkinsBody = ({
     job: string | null
     builds: JenkinsBuild[]
   }>({ job: null, builds: NO_BUILDS })
-  const [buildSel, setBuildSel] = useState(0)
+  const [buildNumber, setBuildNumber] = useState<number | null>(null)
   // Multi-select status filter (all shown by default); builds always newest-first.
   const [statuses, setStatuses] = useState<Set<string>>(
     () => new Set(BUILD_STATUSES),
@@ -227,7 +241,10 @@ export const JenkinsBody = ({
   const [logMatchIdx, setLogMatchIdx] = useState(-1)
 
   const [follow, setFollow] = useState(false)
-  const [autoRefresh, setAutoRefresh] = useState(false)
+  // What `t` chose. Null until it is pressed: refresh while the selected build
+  // runs.
+  const [autoChoice, setAutoChoice] = useState<boolean | null>(null)
+  const [logRetry, setLogRetry] = useState(0)
   const [focus, setFocus] = useState<Focus>(singleJobMode ? "builds" : "jobs")
   const [mode, setMode] = useState<Mode>(null)
   const [draft, setDraft] = useState("") // live text for the active mode
@@ -262,7 +279,7 @@ export const JenkinsBody = ({
     action: "stop" | "trigger"
     n?: number
   } | null>(null)
-  const [tick, setTick] = useState(0) // manual/auto refresh trigger
+  const [tick, setTick] = useState(0) // manual refresh trigger
 
   const jobLimitRef = useRef(jobSearchLimit)
   const abortRef = useRef<AbortController | null>(null)
@@ -273,7 +290,7 @@ export const JenkinsBody = ({
   // focused list's hook listens, so `/` on the logs pane stays the log search.
   const filterKeysFree = overlay === null && confirm === null && mode === null
   const resetJobSel = useCallback(() => setJobKey(null), [])
-  const resetBuildSel = useCallback(() => setBuildSel(0), [])
+  const resetBuildSel = useCallback(() => setBuildNumber(null), [])
   const jobFilter = useFilterMode({
     isActive: filterKeysFree && focus === "jobs",
     onChange: resetJobSel,
@@ -350,25 +367,24 @@ export const JenkinsBody = ({
     )
   }, [builds, statuses, buildFilter.term])
 
+  const buildSel = indexOfSelected(
+    filteredBuilds,
+    (b) => b.number === buildNumber,
+  )
   const selectedBuild = filteredBuilds[buildSel] ?? null
   const selectedBuildNumber = selectedBuild?.number ?? null
-
-  // keep selections in range as filters shrink lists
-  useEffect(() => {
-    if (buildSel >= filteredBuilds.length) setBuildSel(0)
-  }, [filteredBuilds.length, buildSel])
 
   // Log display: a line takes one row (wrap off) or several (wrap on). Only the
   // lines on screen are rendered: highlighting and wrapping a whole 50k-line log
   // holds the event loop, and so every key, for seconds. Rows are cached by
   // LogLine identity, and dropped when a display toggle changes.
-  const rowCacheRef = useRef<{ key: string; map: Map<LogLine, string[]> }>({
+  const rowCacheRef = useRef<{ key: string; map: WeakMap<LogLine, string[]> }>({
     key: "",
-    map: new Map(),
+    map: new WeakMap(),
   })
   const rowCacheKey = `${wrap}|${logContentWidth}|${showLineNumbers}|${logSearchApplied}|${bookmarks.join(",")}`
   if (rowCacheRef.current.key !== rowCacheKey)
-    rowCacheRef.current = { key: rowCacheKey, map: new Map() }
+    rowCacheRef.current = { key: rowCacheKey, map: new WeakMap() }
 
   // Descending = newest line at the top, each line's own rows in reading order.
   // The same sum maps a display index to a log index and back.
@@ -408,11 +424,21 @@ export const JenkinsBody = ({
   }
   const logPosition = toDisplay(logTop)
 
+  const selectionRef = useRef({ job: jobKey, build: buildNumber })
+  selectionRef.current = {
+    job: jobFullName(filteredJobs[jobSel]),
+    build: selectedBuildNumber,
+  }
+  // Hold on to what is selected now, even when it only was as the first row.
+  const pinJob = () => setJobKey((key) => key ?? selectionRef.current.job)
+  const pinBuild = () => setBuildNumber((n) => n ?? selectionRef.current.build)
+
+  const building = selectedBuild?.building === true
+  const autoRefresh = autoChoice ?? building
+
   // ---- load jobs -----------------------------------------------------------
   const jobsLoadRef = useRef(0)
   const jobsShownRef = useRef(false)
-  const selectedJobRef = useRef<string | null>(null)
-  selectedJobRef.current = jobFullName(filteredJobs[jobSel])
   const loadJobs = useCallback(async () => {
     if (singleJobMode) return
     const id = ++jobsLoadRef.current
@@ -439,8 +465,7 @@ export const JenkinsBody = ({
       }
       if (jobsLoadRef.current !== id) return
       jobsShownRef.current = true
-      // Hold on to what is selected now, even if only as the first row.
-      setJobKey((key) => key ?? selectedJobRef.current)
+      pinJob()
       setStatus("Jobs loaded")
     } catch (e) {
       if (jobsLoadRef.current === id)
@@ -473,6 +498,16 @@ export const JenkinsBody = ({
   }, [filteredJobs, preselectJob, singleJobMode])
 
   // ---- load builds when the current job changes ---------------------------
+  const buildsInFlightRef = useRef<Promise<unknown>>(Promise.resolve())
+  const selectNewestRef = useRef(false)
+  const fetchBuilds = (job: string) => {
+    const request = client.listBuilds(job, buildsLimit)
+    buildsInFlightRef.current = Promise.allSettled([
+      buildsInFlightRef.current,
+      request,
+    ])
+    return request
+  }
   useEffect(() => {
     if (!currentJob) {
       mark("builds", false)
@@ -488,13 +523,14 @@ export const JenkinsBody = ({
     let cancelled = false
     mark("builds", true)
     setStatus(`Loading builds for ${currentJob}…`)
-    client
-      .listBuilds(currentJob, buildsLimit)
+    fetchBuilds(currentJob)
       .then((bs) => {
         if (cancelled) return
         mark("builds", false)
         setLoaded({ job: currentJob, builds: bs })
-        setBuildSel(0)
+        if (selectNewestRef.current || awaitingBuilds) setBuildNumber(null)
+        else pinBuild()
+        selectNewestRef.current = false
         setStatus(
           bs.length
             ? chalk.green(`Builds loaded (${bs.length})`)
@@ -514,37 +550,66 @@ export const JenkinsBody = ({
   }, [client, currentJob, currentJobObj?.error, buildsLimit, tick, mark])
 
   // ---- load / follow logs when the selected build changes -----------------
+  // A running build's log is followed, which only fetches what is new, unless
+  // `t` turned refreshing off and `f` did not ask for it. A stream outlives the
+  // moment its build ends (`liveLog`), so that it delivers the last lines.
+  const logKey = `${currentJob}#${selectedBuildNumber}`
+  const [liveLog, setLiveLog] = useState<string | null>(null)
+  const streaming =
+    (follow || autoChoice !== false) && (building || liveLog === logKey)
+  const shownLogRef = useRef<string | null>(null)
+  const loadedLogRef = useRef<string | null>(null)
+  const logFailedRef = useRef(false)
+  const refreshNowRef = useRef<(() => void) | null>(null)
   useEffect(() => {
     if (!currentJob || selectedBuildNumber == null) {
       mark("log", false)
+      shownLogRef.current = null
       setLogLines([])
+      return
+    }
+    const load = `${logKey}@${tick}`
+    if (shownLogRef.current !== logKey) {
+      shownLogRef.current = logKey
+      rawRef.current = ""
+      setLogLines([])
+      setLogTop(null)
+    } else if (!streaming && loadedLogRef.current === load) {
+      mark("log", false)
       return
     }
     const ac = new AbortController()
     abortRef.current?.abort()
     abortRef.current = ac
-    rawRef.current = ""
-    setLogLines([])
-    setLogTop(null)
+    logFailedRef.current = false
     mark("log", true)
     let cancelled = false
-    const building = selectedBuild?.building === true
 
     const runFollow = async () => {
       setStatus(chalk.cyan(`Following build #${selectedBuildNumber}…`))
+      setLiveLog(logKey)
       let appendState: LogAppendState = emptyLogAppendState()
+      let raw = ""
+      let replace = true
       try {
         await client.streamConsole(
           currentJob,
           selectedBuildNumber,
           (chunk) => {
             mark("log", false)
-            rawRef.current += chunk // kept for the final reconcile + log search
+            raw += chunk // kept for the final reconcile + log search
+            rawRef.current = raw
+            loadedLogRef.current = load
             // Process only the new chunk, append its complete lines — O(chunk),
             // not O(whole buffer), so following a long build stays linear.
             const { lines, state } = appendToLog(chunk, appendState)
             appendState = state
-            if (lines.length) setLogLines((prev) => [...prev, ...lines])
+            if (!lines.length) return
+            // The stream starts from the first line: its first chunk takes the
+            // place of whatever this build's log already showed.
+            const fresh = replace
+            replace = false
+            setLogLines((prev) => (fresh ? lines : [...prev, ...lines]))
           },
           2000,
           { signal: ac.signal },
@@ -552,18 +617,24 @@ export const JenkinsBody = ({
         if (!ac.signal.aborted) {
           mark("log", false)
           // Final reconcile: flush the pending partial line & normalise.
-          setLogLines(processLog(rawRef.current))
+          setLogLines(processLog(raw))
+          loadedLogRef.current = load
+          setLiveLog(null)
           setStatus(chalk.green(`Build #${selectedBuildNumber} complete`))
+          refreshNowRef.current?.()
         }
       } catch (e) {
         if (ac.signal.aborted) return
         mark("log", false)
+        logFailedRef.current = true
+        loadedLogRef.current = null
+        setLiveLog(null)
         setStatus(chalk.red(`Follow error: ${(e as Error).message}`))
       }
     }
 
     ;(async () => {
-      if (follow && building) {
+      if (streaming) {
         await runFollow()
         return
       }
@@ -580,11 +651,13 @@ export const JenkinsBody = ({
             return
           }
           mark("log", false)
+          loadedLogRef.current = load
           setLogLines([])
           setStatus(chalk.gray("No console output"))
           return
         }
         mark("log", false)
+        loadedLogRef.current = load
         rawRef.current = text
         const lines = processLog(text)
         setLogLines(lines)
@@ -602,7 +675,7 @@ export const JenkinsBody = ({
       } catch (e) {
         if (!cancelled) {
           mark("log", false)
-          setLogLines([])
+          logFailedRef.current = true
           setStatus(chalk.red(`Log error: ${(e as Error).message}`))
         }
       }
@@ -613,14 +686,63 @@ export const JenkinsBody = ({
       ac.abort()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [client, currentJob, selectedBuildNumber, follow, tick])
+  }, [client, currentJob, selectedBuildNumber, streaming, tick, logRetry])
 
   // ---- auto-refresh --------------------------------------------------------
+  // The next refresh is only scheduled once the last one has answered, so a slow
+  // server is never asked twice at a time. The log is not asked for here: it is
+  // either being followed or finished. Nothing on screen waits for this.
   useEffect(() => {
-    if (!autoRefresh) return
-    const id = setInterval(() => setTick((t) => t + 1), AUTO_REFRESH_MS)
-    return () => clearInterval(id)
-  }, [autoRefresh])
+    if (!autoRefresh || !currentJob || awaitingBuilds) return
+    let stopped = false
+    let timer: NodeJS.Timeout | undefined
+    let running = false
+    let failed = false
+    const schedule = () => {
+      timer = setTimeout(() => void refresh(), AUTO_REFRESH_MS)
+    }
+    const refresh = async () => {
+      if (running) return
+      running = true
+      clearTimeout(timer)
+      await buildsInFlightRef.current
+      if (stopped) return
+      mark("refresh", true)
+      try {
+        const list = await fetchBuilds(currentJob)
+        if (stopped) return
+        pinBuild()
+        setLoaded((prev) => ({
+          job: currentJob,
+          builds: mergeBuilds(
+            prev.job === currentJob ? prev.builds : NO_BUILDS,
+            list,
+            buildsLimit,
+            selectionRef.current.build,
+          ),
+        }))
+        if (failed) setStatus(chalk.green("Refreshed"))
+        failed = false
+        if (logFailedRef.current) setLogRetry((n) => n + 1)
+      } catch (e) {
+        if (stopped) return
+        failed = true
+        setStatus(chalk.red(`Refresh failed: ${(e as Error).message}`))
+      }
+      running = false
+      mark("refresh", false)
+      schedule()
+    }
+    refreshNowRef.current = () => void refresh()
+    schedule()
+    return () => {
+      stopped = true
+      refreshNowRef.current = null
+      clearTimeout(timer)
+      mark("refresh", false)
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [autoRefresh, client, currentJob, awaitingBuilds, buildsLimit, tick])
 
   // ---- log navigation helpers ---------------------------------------------
   const scrollLog = (delta: number) =>
@@ -942,7 +1064,14 @@ export const JenkinsBody = ({
       try {
         await client.triggerBuild(c.job)
         setStatus(chalk.green("Build queued"))
-        setTimeout(() => setTick((t) => t + 1), 1500) // give Jenkins a moment to register the build
+        // Give Jenkins a moment to register the build, then move to it.
+        setTimeout(() => {
+          // Unless they have gone to another job meanwhile.
+          selectNewestRef.current = viewRef.current.build.startsWith(
+            `${c.job}#`,
+          )
+          setTick((t) => t + 1)
+        }, 1500)
       } catch (e) {
         setStatus(chalk.red(`Trigger failed: ${(e as Error).message}`))
       }
@@ -964,9 +1093,11 @@ export const JenkinsBody = ({
         )
       })
     else if (focus === "builds")
-      setBuildSel((s) =>
-        clamp(s + delta, 0, Math.max(0, filteredBuilds.length - 1)),
-      )
+      setBuildNumber((n) => {
+        const at = indexOfSelected(filteredBuilds, (b) => b.number === n)
+        const to = clamp(at + delta, 0, filteredBuilds.length - 1)
+        return filteredBuilds[to]?.number ?? null
+      })
   }
 
   useInput((input, key) => {
@@ -1133,7 +1264,7 @@ export const JenkinsBody = ({
       return
     }
     if (input === "t") {
-      setAutoRefresh((v) => !v)
+      setAutoChoice(!autoRefresh)
       setStatus(
         `Auto-refresh ${!autoRefresh ? `${AUTO_REFRESH_MS / 1000}s` : "OFF"}`,
       )
@@ -1566,7 +1697,7 @@ export const JenkinsBody = ({
           >
             {logLines.length === 0 ? (
               awaitingBuilds || pending.has("log") ? (
-                <Spinner label="Loading logs…" />
+                <Text color="gray">Loading logs…</Text>
               ) : (
                 <Text color="gray">
                   {selectedBuild ? "No logs" : "No logs — select a build"}
