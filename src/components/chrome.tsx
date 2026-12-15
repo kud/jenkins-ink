@@ -1,15 +1,19 @@
 import { Box, Text } from "ink"
 import type { ReactNode } from "react"
+import { Spinner } from "@kud/ink-ui"
 
 // Full-width bottom bar: context on the left, state chips + hints on the right.
+// `busy` puts a spinner before the context while a request is in flight.
 export const StatusBar = ({
   left,
   right,
   width,
+  busy = false,
 }: {
   left: string
   right: string
   width: number
+  busy?: boolean
 }) => (
   <Box
     width={width}
@@ -19,7 +23,14 @@ export const StatusBar = ({
     paddingX={1}
     justifyContent="space-between"
   >
-    <Text wrap="truncate">{left}</Text>
+    <Box>
+      {busy ? (
+        <Box flexShrink={0} marginRight={1}>
+          <Spinner />
+        </Box>
+      ) : null}
+      <Text wrap="truncate">{left}</Text>
+    </Box>
     {right ? <Text wrap="truncate">{right}</Text> : null}
   </Box>
 )
