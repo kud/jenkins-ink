@@ -57,7 +57,9 @@ const mount = (overrides: Record<string, unknown>, singleJob = true) => {
       await delay()
     }
   }
-  return { ...view, press }
+  const sees = (text: string) =>
+    vi.waitFor(() => expect(view.lastFrame()).toContain(text), 4000)
+  return { ...view, press, sees }
 }
 
 beforeEach(() => {
@@ -68,11 +70,11 @@ afterEach(() => cleanup())
 describe("JenkinsBody with a large log", () => {
   it("renders only the lines around the window", async () => {
     const text = Array.from({ length: 50_000 }, (_, i) => `line ${i + 1}`)
-    const { lastFrame, press } = mount({
+    const { lastFrame, press, sees } = mount({
       getConsoleText: async () => text.join("\n"),
     })
     await delay(200)
-    expect(lastFrame()).toContain("line 50000")
+    await sees("line 50000")
     await press("3", "g", "G")
     expect(lastFrame()).toMatch(/ 1 +line 1\b/)
     expect(vi.mocked(lineRows).mock.calls.length).toBeLessThan(500)
@@ -81,20 +83,20 @@ describe("JenkinsBody with a large log", () => {
 
 describe("JenkinsBody while a request is pending", () => {
   it("says the log is loading, and another build can be picked", async () => {
-    const { lastFrame, press } = mount({
+    const { lastFrame, press, sees } = mount({
       getConsoleText: (_job: string, number: number) =>
         number === 2 ? never() : Promise.resolve("log of the first build"),
     })
     await delay()
-    expect(lastFrame()).toContain("Loading logs…")
+    await sees("Loading logs…")
     await press(DOWN)
-    expect(lastFrame()).toContain("log of the first build")
+    await sees("log of the first build")
     expect(lastFrame()).not.toContain("Loading logs…")
   })
 
   it("does not show one job's builds under another", async () => {
     const getConsoleText = vi.fn(async () => "text")
-    const { lastFrame, press } = mount(
+    const { lastFrame, press, sees } = mount(
       {
         listBuilds: (job: string) =>
           job === "web" ? never() : Promise.resolve([build(2)]),
@@ -103,21 +105,21 @@ describe("JenkinsBody while a request is pending", () => {
       false,
     )
     await delay()
-    expect(lastFrame()).toContain("#2")
+    await sees("#2")
     await press(DOWN)
-    expect(lastFrame()).toContain("Loading builds…")
+    await sees("Loading builds…")
     expect(lastFrame()).not.toContain("#2")
     expect(getConsoleText).not.toHaveBeenCalledWith("web", 2)
   })
 
   it("drops a stages answer that arrives after moving on", async () => {
     const stages = deferred<unknown>()
-    const { lastFrame, press } = mount({
+    const { lastFrame, press, sees } = mount({
       getPipelineStages: () => stages.promise,
     })
-    await delay()
+    await sees("first line")
     await press("p")
-    expect(lastFrame()).toContain("Loading s") // cut short at 100 columns
+    await sees("Loading s") // cut short at 100 columns
     await press(DOWN)
     stages.resolve({ stages: [{ id: "1", name: "Compile" }] })
     await delay()
@@ -126,19 +128,19 @@ describe("JenkinsBody while a request is pending", () => {
 
   it("shows loading and failure inside the stages overlay", async () => {
     let fail = (_: Error) => {}
-    const { lastFrame, press } = mount({
+    const { lastFrame, press, sees } = mount({
       getPipelineStages: async () => ({
         stages: [{ id: "1", name: "Compile" }],
       }),
       getStageSteps: () => new Promise((_, reject) => (fail = reject)),
     })
-    await delay()
+    await sees("first line")
     await press("p", RETURN)
-    expect(lastFrame()).toContain("Loading steps for Compile…")
+    await sees("Loading steps for Compile…")
     fail(new Error("HTTP 500"))
     await delay()
-    expect(lastFrame()).toContain("Steps error: HTTP 500")
+    await sees("Steps error: HTTP 500")
     await press(ESC)
-    expect(lastFrame()).toContain("Builds")
+    await sees("Builds")
   })
 })

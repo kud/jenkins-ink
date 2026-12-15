@@ -11,11 +11,12 @@ import chalk from "chalk"
 import { exec } from "node:child_process"
 import { writeFileSync } from "node:fs"
 import { resolve } from "node:path"
-import type {
-  JenkinsClient,
-  JenkinsArtifact,
-  JenkinsBuild,
-  JenkinsJob,
+import {
+  jobPath,
+  type JenkinsClient,
+  type JenkinsArtifact,
+  type JenkinsBuild,
+  type JenkinsJob,
 } from "@kud/jenkins"
 import {
   appendToLog,
@@ -86,8 +87,37 @@ const BUILD_STATUSES = [
 const AUTO_REFRESH_MS = 10000
 const NO_BUILDS: JenkinsBuild[] = []
 
+// The index of the selected item, or the first one when it is not listed.
+const indexOfSelected = <T,>(items: T[], selected: (item: T) => boolean) =>
+  Math.max(0, items.findIndex(selected))
+
 const clamp = (v: number, lo: number, hi: number) =>
   Math.max(lo, Math.min(hi, v))
+
+// `name` is only the last segment ("main"), which a job in another folder or at
+// the top level can share: every request and action needs the whole path.
+const jobFullName = (job: JenkinsJob | undefined): string | null =>
+  job?.fullName || job?.name || null
+
+// A branch called "feature/login" is listed as "feature%2Flogin".
+const sameJob = (a: string | null, b: string | null) =>
+  a?.replace(/%2F/gi, "/") === b?.replace(/%2F/gi, "/")
+
+// The job's path on the web. A build's own URL is the better source: in a typed
+// "repo/feature/login", only Jenkins knows which slashes belong to the branch.
+// Its segments are encoded again because the result reaches a shell.
+const webPath = (job: string, build: JenkinsBuild | null): string => {
+  const { url } = (build ?? {}) as { url?: string }
+  const at = url?.indexOf("/job/") ?? -1
+  if (!url || at < 0) return jobPath(job)
+  return url
+    .slice(at + 1)
+    .split("/")
+    .filter(Boolean)
+    .slice(0, -1) // the build number
+    .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
+    .join("/")
+}
 
 const buildState = (b: JenkinsBuild) =>
   b.building ? "RUNNING" : b.result || "UNKNOWN"
@@ -161,7 +191,9 @@ export const JenkinsBody = ({
       ? [{ name: jobsFilter[0], fullName: jobsFilter[0] }]
       : [],
   )
-  const [jobSel, setJobSel] = useState(0)
+  // Names the job, not its row, so a refresh cannot move the selection to
+  // another one. Null is the first row.
+  const [jobKey, setJobKey] = useState<string | null>(null)
   const [foldersOnly, setFoldersOnly] = useState(false)
 
   // Kept with the job they were loaded for: while another job's builds are on
@@ -224,7 +256,9 @@ export const JenkinsBody = ({
       }),
     [],
   )
+  // Names its job: the list can still change between the question and the `y`.
   const [confirm, setConfirm] = useState<{
+    job: string
     action: "stop" | "trigger"
     n?: number
   } | null>(null)
@@ -238,7 +272,7 @@ export const JenkinsBody = ({
   // letters back as hotkeys, `/` again edits it, `esc` clears it. Only the
   // focused list's hook listens, so `/` on the logs pane stays the log search.
   const filterKeysFree = overlay === null && confirm === null && mode === null
-  const resetJobSel = useCallback(() => setJobSel(0), [])
+  const resetJobSel = useCallback(() => setJobKey(null), [])
   const resetBuildSel = useCallback(() => setBuildSel(0), [])
   const jobFilter = useFilterMode({
     isActive: filterKeysFree && focus === "jobs",
@@ -289,10 +323,11 @@ export const JenkinsBody = ({
     return list
   }, [jobs, jobFilter.term, foldersOnly])
 
+  const jobSel = indexOfSelected(filteredJobs, (j) => jobFullName(j) === jobKey)
   const currentJob =
     singleJobMode && jobsFilter
       ? jobsFilter[0]
-      : (filteredJobs[jobSel]?.name ?? null)
+      : jobFullName(filteredJobs[jobSel])
   const currentJobObj = singleJobMode ? null : (filteredJobs[jobSel] ?? null)
   const builds = loaded.job === currentJob ? loaded.builds : NO_BUILDS
   const awaitingBuilds = currentJob !== null && loaded.job !== currentJob
@@ -319,9 +354,6 @@ export const JenkinsBody = ({
   const selectedBuildNumber = selectedBuild?.number ?? null
 
   // keep selections in range as filters shrink lists
-  useEffect(() => {
-    if (jobSel >= filteredJobs.length) setJobSel(0)
-  }, [filteredJobs.length, jobSel])
   useEffect(() => {
     if (buildSel >= filteredBuilds.length) setBuildSel(0)
   }, [filteredBuilds.length, buildSel])
@@ -377,24 +409,44 @@ export const JenkinsBody = ({
   const logPosition = toDisplay(logTop)
 
   // ---- load jobs -----------------------------------------------------------
+  const jobsLoadRef = useRef(0)
+  const jobsShownRef = useRef(false)
+  const selectedJobRef = useRef<string | null>(null)
+  selectedJobRef.current = jobFullName(filteredJobs[jobSel])
   const loadJobs = useCallback(async () => {
     if (singleJobMode) return
+    const id = ++jobsLoadRef.current
+    const show = (list: JenkinsJob[]) => {
+      if (jobsLoadRef.current === id) setJobs(list.slice())
+    }
     mark("jobs", true)
     setStatus("Loading jobs…")
     try {
       if (jobsFilter && jobsFilter.length) {
-        setJobs(await client.getSpecificJobs(jobsFilter))
+        show(await client.getSpecificJobs(jobsFilter))
       } else {
+        // The first load fills the list as it goes; a later one replaces it
+        // whole, or the list would empty and the selection with it.
+        let list: JenkinsJob[] = []
         await client.searchJobsIncremental("", {
           limit: jobLimitRef.current,
-          onBatch: (list) => setJobs(list.slice()),
+          onBatch: (batch) => {
+            list = batch
+            if (!jobsShownRef.current) show(batch)
+          },
         })
+        show(list)
       }
+      if (jobsLoadRef.current !== id) return
+      jobsShownRef.current = true
+      // Hold on to what is selected now, even if only as the first row.
+      setJobKey((key) => key ?? selectedJobRef.current)
       setStatus("Jobs loaded")
     } catch (e) {
-      setStatus(`Job load error: ${(e as Error).message}`)
+      if (jobsLoadRef.current === id)
+        setStatus(`Job load error: ${(e as Error).message}`)
     } finally {
-      mark("jobs", false)
+      if (jobsLoadRef.current === id) mark("jobs", false)
     }
   }, [client, jobsFilter, singleJobMode, mark])
 
@@ -411,9 +463,11 @@ export const JenkinsBody = ({
       !filteredJobs.length
     )
       return
-    const idx = filteredJobs.findIndex((j) => j.name === preselectJob)
+    const idx = filteredJobs.findIndex((j) =>
+      sameJob(jobFullName(j), preselectJob),
+    )
     if (idx >= 0) {
-      setJobSel(idx)
+      setJobKey(jobFullName(filteredJobs[idx]))
       preselectDone.current = true
     }
   }, [filteredJobs, preselectJob, singleJobMode])
@@ -631,13 +685,12 @@ export const JenkinsBody = ({
       return
     }
     const base = client.baseUrl.replace(/\/$/, "")
+    const page = `${base}/${webPath(currentJob, selectedBuild)}/`
     if (focus === "builds" && selectedBuild) {
-      openInBrowser(
-        `${base}/job/${encodeURIComponent(currentJob)}/${selectedBuild.number}/`,
-      )
+      openInBrowser(`${page}${selectedBuild.number}/`)
       setStatus(`Opening build #${selectedBuild.number}…`)
     } else {
-      openInBrowser(`${base}/job/${encodeURIComponent(currentJob)}/`)
+      openInBrowser(page)
       setStatus(`Opening ${currentJob}…`)
     }
   }
@@ -851,11 +904,19 @@ export const JenkinsBody = ({
     setOverlay("actions")
   }
 
+  const askToStop = (build: JenkinsBuild) => {
+    if (currentJob)
+      setConfirm({ job: currentJob, action: "stop", n: build.number })
+  }
+  const askToTrigger = () => {
+    if (currentJob) setConfirm({ job: currentJob, action: "trigger" })
+    else setStatus("No job selected")
+  }
+
   const runAction = (item: ActionItem) => {
     setOverlay(null)
-    if (item.key === "abort" && selectedBuild)
-      setConfirm({ action: "stop", n: selectedBuild.number })
-    else if (item.key === "trigger") setConfirm({ action: "trigger" })
+    if (item.key === "abort" && selectedBuild) askToStop(selectedBuild)
+    else if (item.key === "trigger") askToTrigger()
     else if (item.key === "web") openWeb()
     else if (item.key === "artifacts") void openArtifacts()
     else if (item.key === "stages") void openStages()
@@ -866,20 +927,20 @@ export const JenkinsBody = ({
   const runConfirmed = async () => {
     const c = confirm
     setConfirm(null)
-    if (!c || !currentJob) return
+    if (!c) return
     if (c.action === "stop" && c.n != null) {
       setStatus(chalk.yellow(`Stopping #${c.n}…`))
       try {
-        await client.stopBuild(currentJob, c.n)
+        await client.stopBuild(c.job, c.n)
         setStatus(chalk.green(`Aborted #${c.n}`))
         setTick((t) => t + 1)
       } catch (e) {
         setStatus(chalk.red(`Stop failed: ${(e as Error).message}`))
       }
     } else if (c.action === "trigger") {
-      setStatus(chalk.yellow(`Triggering ${currentJob}…`))
+      setStatus(chalk.yellow(`Triggering ${c.job}…`))
       try {
-        await client.triggerBuild(currentJob)
+        await client.triggerBuild(c.job)
         setStatus(chalk.green("Build queued"))
         setTimeout(() => setTick((t) => t + 1), 1500) // give Jenkins a moment to register the build
       } catch (e) {
@@ -896,9 +957,12 @@ export const JenkinsBody = ({
 
   const moveListSelection = (delta: number) => {
     if (focus === "jobs")
-      setJobSel((s) =>
-        clamp(s + delta, 0, Math.max(0, filteredJobs.length - 1)),
-      )
+      setJobKey((key) => {
+        const at = indexOfSelected(filteredJobs, (j) => jobFullName(j) === key)
+        return jobFullName(
+          filteredJobs[clamp(at + delta, 0, filteredJobs.length - 1)],
+        )
+      })
     else if (focus === "builds")
       setBuildSel((s) =>
         clamp(s + delta, 0, Math.max(0, filteredBuilds.length - 1)),
@@ -1035,14 +1099,12 @@ export const JenkinsBody = ({
     }
     // Direct shortcuts (also available from the menu):
     if (input === "x") {
-      if (selectedBuild?.building)
-        setConfirm({ action: "stop", n: selectedBuild.number })
+      if (selectedBuild?.building) askToStop(selectedBuild)
       else setStatus("Selected build is not running")
       return
     }
     if (input === "T") {
-      if (currentJob) setConfirm({ action: "trigger" })
-      else setStatus("No job selected")
+      askToTrigger()
       return
     }
 
@@ -1173,8 +1235,8 @@ export const JenkinsBody = ({
     if (confirm) {
       const q =
         confirm.action === "stop"
-          ? `Abort running build #${confirm.n}?`
-          : `Trigger a new build of ${currentJob}?`
+          ? `Abort running build #${confirm.n} of ${confirm.job}?`
+          : `Trigger a new build of ${confirm.job}?`
       return { left: chalk.bold.red(q), right: chalk.gray("y / N") }
     }
     if (mode) {
