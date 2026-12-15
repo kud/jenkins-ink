@@ -85,25 +85,6 @@ export interface RenderLineOpts {
   searchQuery?: string | null
 }
 
-const lineGutter = (line: LogLine, bookmarked: boolean): string => {
-  const num = chalk.gray(String(line.number).padStart(4, " "))
-  const mark = bookmarked ? chalk.yellow("◆ ") : "  " // single-width marker
-  return `${num}${mark} `
-}
-
-// Produce the final chalk-formatted string for one visible log line, including
-// the optional line-number gutter and bookmark marker.
-export const renderLogLine = (line: LogLine, opts: RenderLineOpts): string => {
-  // stripIcons keeps every char single-width so the pane border stays aligned.
-  const body = stripIcons(
-    opts.searchQuery
-      ? highlightMatches(line.raw, opts.searchQuery)
-      : formatLogsChunk(line.raw),
-  )
-  if (!opts.showLineNumbers) return body || " "
-  return lineGutter(line, opts.bookmarked) + body
-}
-
 // Incremental processing for live-follow: process only the newly-arrived chunk
 // instead of re-cleaning the whole accumulated buffer every tick (which is
 // O(n²) over a long build). Carries a `pending` partial line across chunks
@@ -150,48 +131,48 @@ export interface LineRowsOpts extends RenderLineOpts {
   wrap: boolean
 }
 
-// The terminal rows one log line takes in a pane `width` cells wide.
+// The terminal rows one log line takes in a pane `width` cells wide. The text is
+// wrapped to what the gutter leaves, so every row fits: the pane cuts off what
+// does not. wrap-ansi carries colours across the break.
 export const lineRows = (line: LogLine, opts: LineRowsOpts): string[] => {
-  const gutter = opts.showLineNumbers ? 7 : 0
-  if (line.raw.length <= MAX_HIGHLIGHT_LENGTH) {
-    const rendered = renderLogLine(line, opts)
-    return opts.wrap
-      ? toVisualLines([rendered], opts.width, gutter)
-      : [rendered]
-  }
-  const textWidth = Math.max(1, opts.width - gutter)
-  const raw = line.raw.replace(/\t/g, " ")
-  const text = opts.wrap ? raw : raw.slice(0, textWidth)
-  const [blank, first] = opts.showLineNumbers
-    ? [" ".repeat(gutter), lineGutter(line, opts.bookmarked)]
-    : ["", ""]
-  const rows: string[] = []
-  for (let at = 0; at < text.length; at += textWidth) {
-    const piece = text.slice(at, at + textWidth)
-    rows.push(
-      (at === 0 ? first : blank) +
-        highlightMatches(piece, opts.searchQuery ?? ""),
-    )
-  }
-  return rows
+  const number = String(line.number).padStart(4, " ")
+  const gutter = opts.showLineNumbers ? number.length + 3 : 0
+  const width = Math.max(1, opts.width - gutter)
+  const rows =
+    line.raw.length > MAX_HIGHLIGHT_LENGTH
+      ? cutRows(line.raw, width, opts)
+      : highlightRows(line.raw, width, opts)
+  if (!opts.showLineNumbers) return rows.map((row) => row || " ")
+  const marker = opts.bookmarked ? chalk.yellow("◆ ") : "  " // single-width
+  const first = `${chalk.gray(number)}${marker} `
+  const blank = " ".repeat(gutter)
+  return rows.map((row, i) => (i === 0 ? first : blank) + row)
 }
 
-// Wrap already-rendered (ANSI-coloured) lines to `width`, flattening each into
-// one or more visual rows. wrap-ansi keeps colour codes intact across the break.
-// Continuation rows are indented to align under the gutter when line numbers show.
-export const toVisualLines = (
-  rendered: string[],
+const highlightRows = (
+  raw: string,
   width: number,
-  gutter = 0,
+  { wrap, searchQuery }: LineRowsOpts,
 ): string[] => {
-  const w = Math.max(1, width)
-  const pad = gutter > 0 ? " ".repeat(gutter) : ""
-  const out: string[] = []
-  for (const line of rendered) {
-    const segments = wrapAnsi(line, w, { hard: true, trim: false }).split("\n")
-    segments.forEach((seg, i) => out.push(i === 0 ? seg : pad + seg))
-  }
-  return out
+  // stripIcons keeps every char single-width so the pane border stays aligned.
+  const text = stripIcons(
+    searchQuery ? highlightMatches(raw, searchQuery) : formatLogsChunk(raw),
+  )
+  return wrap
+    ? wrapAnsi(text, width, { hard: true, trim: false }).split("\n")
+    : [text]
+}
+
+const cutRows = (
+  raw: string,
+  width: number,
+  { wrap, searchQuery }: LineRowsOpts,
+): string[] => {
+  const text = raw.replace(/\t/g, " ").slice(0, wrap ? raw.length : width)
+  const rows: string[] = []
+  for (let at = 0; at < text.length; at += width)
+    rows.push(highlightMatches(text.slice(at, at + width), searchQuery ?? ""))
+  return rows
 }
 
 // Line indices (0-based) whose raw text contains the query — for n/N navigation.
