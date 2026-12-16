@@ -49,6 +49,12 @@ const mount = ({
     getSpecificJobs: async () => jobs.slice(1),
     listBuilds: vi.fn(async () => [build]),
     getConsoleText: vi.fn(async () => "console text"),
+    streamConsole: vi.fn(
+      async (_job: string, _number: number, push: (text: string) => void) => {
+        push("console text\n")
+        await new Promise(() => {})
+      },
+    ),
     getArtifacts: vi.fn(async () => ({ artifacts: [] })),
     getPipelineStages: vi.fn(async () => ({
       stages: [{ id: "11", name: "Compile" }],
@@ -115,7 +121,12 @@ describe("JenkinsBody with nested jobs", () => {
     const { client, press, sees } = mount({ building: true })
     await sees("console text")
     await press(DOWN)
-    await called(client.getConsoleText, NESTED, 7)
+    await vi.waitFor(() =>
+      expect(client.streamConsole.mock.lastCall?.slice(0, 2)).toEqual([
+        NESTED,
+        7,
+      ]),
+    )
     await press("T")
     await sees(`Trigger a new build of ${NESTED}?`)
     await press("y")
