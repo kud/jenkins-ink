@@ -1,12 +1,17 @@
+import { readFileSync, writeFileSync } from "node:fs"
 import React from "react"
 import { afterEach, describe, it, expect, vi } from "vitest"
 import { cleanup, render } from "ink-testing-library"
 import type { JenkinsBuild, JenkinsClient, JenkinsJob } from "@kud/jenkins"
 import { JenkinsBody } from "./jenkins-body.js"
 
-// Never a real browser.
-const { exec } = vi.hoisted(() => ({ exec: vi.fn() }))
-vi.mock("node:child_process", () => ({ exec }))
+// See test-setup.ts: the opener is always a fake one that writes here.
+const openedUrls = process.env.OPENED_URLS!
+const opened = (url: string) =>
+  vi.waitFor(
+    () => expect(readFileSync(openedUrls, "utf8")).toBe(`${url}\n`),
+    4000,
+  )
 
 const ESC = String.fromCharCode(27)
 const DOWN = `${ESC}[B`
@@ -94,7 +99,7 @@ const called = (mock: unknown, ...args: unknown[]) =>
 
 afterEach(() => {
   cleanup()
-  exec.mockClear()
+  writeFileSync(openedUrls, "")
 })
 
 describe("JenkinsBody with nested jobs", () => {
@@ -194,8 +199,8 @@ describe("JenkinsBody with nested jobs", () => {
     await called(client.getConsoleText, BRANCH, 7)
     await sees("console text")
     await press("2", "w")
-    expect(exec.mock.calls.at(-1)?.[0]).toContain(
-      '"https://jenkins.example.test/job/acme/job/api-gateway/job/feature%252Flogin/7/"',
+    await opened(
+      "https://jenkins.example.test/job/acme/job/api-gateway/job/feature%252Flogin/7/",
     )
   })
 
@@ -207,8 +212,8 @@ describe("JenkinsBody with nested jobs", () => {
     })
     await sees("console text")
     await press("w")
-    expect(exec.mock.calls.at(-1)?.[0]).toContain(
-      '"https://jenkins.example.test/job/acme/job/api-gateway/job/feature%252F%24(x)/7/"',
+    await opened(
+      "https://jenkins.example.test/job/acme/job/api-gateway/job/feature%252F$(x)/7/",
     )
   })
 })
