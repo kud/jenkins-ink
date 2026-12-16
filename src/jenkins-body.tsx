@@ -261,7 +261,9 @@ export const JenkinsBody = ({
   const [stepLog, setStepLog] = useState("")
   const [stepLogScroll, setStepLogScroll] = useState(0)
   const [status, setStatus] = useState("Initializing…")
-  const [pending, setPending] = useState<ReadonlySet<Request>>(new Set())
+  const [pending, setPending] = useState<ReadonlySet<Request>>(
+    () => new Set(singleJobMode ? [] : ["jobs"]), // asked for on mount
+  )
   const mark = useCallback(
     (request: Request, inFlight: boolean) =>
       setPending((prev) => {
@@ -348,6 +350,9 @@ export const JenkinsBody = ({
   const currentJobObj = singleJobMode ? null : (filteredJobs[jobSel] ?? null)
   const builds = loaded.job === currentJob ? loaded.builds : NO_BUILDS
   const awaitingBuilds = currentJob !== null && loaded.job !== currentJob
+  // Nothing can be picked yet: builds and log follow from the first job.
+  const loadingBuilds =
+    awaitingBuilds || (currentJob === null && pending.has("jobs"))
 
   const filteredBuilds = useMemo(() => {
     // Always newest-first; filter by the selected status set (states outside the
@@ -1666,7 +1671,7 @@ export const JenkinsBody = ({
             selected={buildSel}
             rows={listRows - (buildFilter.active ? 1 : 0)}
             emptyText={
-              awaitingBuilds
+              loadingBuilds
                 ? "Loading builds…"
                 : currentJob
                   ? "No builds"
@@ -1686,7 +1691,11 @@ export const JenkinsBody = ({
             <Text color="cyan" bold wrap="truncate">
               Build Info
             </Text>
-            <BuildInfo build={selectedBuild} />
+            {loadingBuilds ? (
+              <Text color="gray">Loading…</Text>
+            ) : (
+              <BuildInfo build={selectedBuild} />
+            )}
           </Box>
           <Panel
             title="Logs"
@@ -1696,7 +1705,7 @@ export const JenkinsBody = ({
             height={Math.max(3, bodyHeight - metadataHeight)}
           >
             {logLines.length === 0 ? (
-              awaitingBuilds || pending.has("log") ? (
+              loadingBuilds || pending.has("log") ? (
                 <Text color="gray">Loading logs…</Text>
               ) : (
                 <Text color="gray">

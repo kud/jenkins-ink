@@ -82,6 +82,21 @@ describe("JenkinsBody with a large log", () => {
 })
 
 describe("JenkinsBody while a request is pending", () => {
+  it("asks to pick a job only once the jobs are there", async () => {
+    const search = deferred<void>()
+    const { frames, sees } = mount(
+      { searchJobsIncremental: () => search.promise },
+      false,
+    )
+    await sees("Loading jobs…")
+    await sees("Loading builds…")
+    await sees("Loading logs…")
+    expect(frames.join()).not.toMatch(/Select a|select a/)
+    search.resolve()
+    await sees("No jobs")
+    await sees("Select a job")
+  })
+
   it("says the log is loading, and another build can be picked", async () => {
     const { lastFrame, press, sees } = mount({
       getConsoleText: (_job: string, number: number) =>
