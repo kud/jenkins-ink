@@ -8,6 +8,7 @@ import {
 } from "react"
 import { Box, Text, useInput, useWindowSize } from "ink"
 import chalk from "chalk"
+import wrapAnsi from "wrap-ansi"
 import {
   jobPath,
   type JenkinsClient,
@@ -36,6 +37,12 @@ import {
 import { Overlay, StatusBar } from "./components/chrome.js"
 import { FilterBar, Panel, Spinner, useFilterMode } from "@kud/ink-ui"
 import { openInBrowser, saveArtifact } from "./lib/host.js"
+import {
+  readForm,
+  showText,
+  triggerCommand,
+  type TriggerForm,
+} from "./lib/trigger-form.js"
 import { BuildInfo } from "./components/build-info.js"
 import { BuildList } from "./components/build-list.js"
 import { JobList } from "./components/job-list.js"
@@ -63,7 +70,13 @@ export interface JenkinsBodyProps {
 type Focus = "jobs" | "builds" | "logs"
 type Mode = null | "logSearch" | "jobLimit"
 type OverlayKind =
-  null | "help" | "artifacts" | "actions" | "statusFilter" | "stages"
+  | null
+  | "help"
+  | "artifacts"
+  | "actions"
+  | "statusFilter"
+  | "stages"
+  | "trigger"
 type StageLevel = "stages" | "steps" | "log"
 type Request = "jobs" | "builds" | "log" | "detail" | "refresh"
 
@@ -264,8 +277,12 @@ export const JenkinsBody = ({
   // Names its job: the list can still change between the question and the `y`.
   const [confirm, setConfirm] = useState<{
     job: string
-    action: "stop" | "trigger"
-    n?: number
+    n: number
+  } | null>(null)
+  // No `form` yet: its parameters are still on their way, so `y` does nothing.
+  const [trigger, setTrigger] = useState<{
+    job: string
+    form?: TriggerForm
   } | null>(null)
   const [tick, setTick] = useState(0) // manual refresh trigger
 
@@ -820,6 +837,8 @@ export const JenkinsBody = ({
     stage: overlay === "stages" ? `${stageLevel}:${stageSel}` : null,
     step: overlay === "stages" ? `${stageLevel}:${stageSel}:${stepSel}` : null,
   }
+  const triggerRef = useRef(trigger)
+  triggerRef.current = trigger
   const viewRef = useRef(view)
   viewRef.current = view
   const detailRef = useRef(0)
@@ -1021,54 +1040,89 @@ export const JenkinsBody = ({
   }
 
   const askToStop = (build: JenkinsBuild) => {
-    if (currentJob)
-      setConfirm({ job: currentJob, action: "stop", n: build.number })
+    if (currentJob) setConfirm({ job: currentJob, n: build.number })
   }
-  const askToTrigger = () => {
-    if (currentJob) setConfirm({ job: currentJob, action: "trigger" })
-    else setStatus("No job selected")
+  const askToTrigger = async () => {
+    if (!currentJob) return setStatus("No job selected")
+    const asked = { job: currentJob }
+    setTrigger(asked)
+    setOverlay("trigger")
+    try {
+      const form = readForm(await client.getJobParameters(asked.job))
+      // Closed, or asked again, while this was on its way.
+      setTrigger((now) => (now === asked ? { ...asked, form } : now))
+    } catch (e) {
+      if (triggerRef.current !== asked) return
+      closeTrigger()
+      setStatus(
+        chalk.red(
+          `Not triggered, its parameters are unknown: ${(e as Error).message}`,
+        ),
+      )
+    }
   }
+  const closeTrigger = () => {
+    setTrigger(null)
+    setOverlay(null)
+  }
+
+  // Every value in full, or `fits` is false and nothing is sent: half a value
+  // is not something to say yes to.
+  const triggerWidth = Math.min(cols - 4, 100) - 4
+  const triggerRows = (trigger?.form?.values ?? []).flatMap(([name, value]) =>
+    wrapAnsi(
+      `${chalk.cyan(showText(name))} = ${showText(value)}`,
+      Math.max(1, triggerWidth - 2),
+      { hard: true, trim: false },
+    )
+      .split("\n")
+      // Indented, so the rest of a long value cannot pass for another one.
+      .map((row, i) => (i ? `  ${row}` : row)),
+  )
+  const triggerFits = triggerRows.length <= rows - 8
+  const triggerReady =
+    !!trigger?.form && trigger.form.refused.length === 0 && triggerFits
 
   const runAction = (item: ActionItem) => {
     setOverlay(null)
     if (item.key === "abort" && selectedBuild) askToStop(selectedBuild)
-    else if (item.key === "trigger") askToTrigger()
+    else if (item.key === "trigger") void askToTrigger()
     else if (item.key === "web") openWeb()
     else if (item.key === "artifacts") void openArtifacts()
     else if (item.key === "stages") void openStages()
   }
 
-  // Execute a gated build action (abort a running build / trigger a new run).
   // Jenkins exposes a single "abort" — stop/kill/cancel all resolve to stopBuild.
-  const runConfirmed = async () => {
+  const stopConfirmed = async () => {
     const c = confirm
     setConfirm(null)
     if (!c) return
-    if (c.action === "stop" && c.n != null) {
-      setStatus(chalk.yellow(`Stopping #${c.n}…`))
-      try {
-        await client.stopBuild(c.job, c.n)
-        setStatus(chalk.green(`Aborted #${c.n}`))
+    setStatus(chalk.yellow(`Stopping #${c.n}…`))
+    try {
+      await client.stopBuild(c.job, c.n)
+      setStatus(chalk.green(`Aborted #${c.n}`))
+      setTick((t) => t + 1)
+    } catch (e) {
+      setStatus(chalk.red(`Stop failed: ${(e as Error).message}`))
+    }
+  }
+
+  const triggerConfirmed = async (job: string, { values }: TriggerForm) => {
+    closeTrigger()
+    setStatus(chalk.yellow(`Triggering ${job}…`))
+    try {
+      if (values.length)
+        await client.triggerBuildWithParameters(job, Object.fromEntries(values))
+      else await client.triggerBuild(job)
+      setStatus(chalk.green("Build queued"))
+      // Give Jenkins a moment to register the build, then move to it.
+      setTimeout(() => {
+        // Unless they have gone to another job meanwhile.
+        selectNewestRef.current = viewRef.current.build.startsWith(`${job}#`)
         setTick((t) => t + 1)
-      } catch (e) {
-        setStatus(chalk.red(`Stop failed: ${(e as Error).message}`))
-      }
-    } else if (c.action === "trigger") {
-      setStatus(chalk.yellow(`Triggering ${c.job}…`))
-      try {
-        await client.triggerBuild(c.job)
-        setStatus(chalk.green("Build queued"))
-        // Give Jenkins a moment to register the build, then move to it.
-        setTimeout(() => {
-          // Unless they have gone to another job meanwhile.
-          selectNewestRef.current = viewRef.current.build.startsWith(
-            `${c.job}#`,
-          )
-          setTick((t) => t + 1)
-        }, 1500)
-      } catch (e) {
-        setStatus(chalk.red(`Trigger failed: ${(e as Error).message}`))
-      }
+      }, 1500)
+    } catch (e) {
+      setStatus(chalk.red(`Trigger failed: ${(e as Error).message}`))
     }
   }
 
@@ -1178,9 +1232,26 @@ export const JenkinsBody = ({
       return
     }
 
-    // ---- confirmation gate (build actions) ----
+    if (overlay === "trigger") {
+      if (input === "y" || input === "Y") {
+        // Ignored, not refused, while the parameters load.
+        if (trigger?.form && triggerReady)
+          void triggerConfirmed(trigger.job, trigger.form)
+      } else if (
+        key.escape ||
+        input === "n" ||
+        input === "N" ||
+        input === "q"
+      ) {
+        closeTrigger()
+        setStatus("Not triggered")
+      }
+      return
+    }
+
+    // ---- confirmation gate ----
     if (confirm) {
-      if (input === "y" || input === "Y") void runConfirmed()
+      if (input === "y" || input === "Y") void stopConfirmed()
       else {
         setConfirm(null)
         setStatus("Cancelled")
@@ -1358,10 +1429,7 @@ export const JenkinsBody = ({
   // Footer: context on the left, live state chips + hints right-aligned.
   const footer = (() => {
     if (confirm) {
-      const q =
-        confirm.action === "stop"
-          ? `Abort running build #${confirm.n} of ${confirm.job}?`
-          : `Trigger a new build of ${confirm.job}?`
+      const q = `Abort running build #${confirm.n} of ${confirm.job}?`
       return { left: chalk.bold.red(q), right: chalk.gray("y / N") }
     }
     if (mode) {
@@ -1581,6 +1649,65 @@ export const JenkinsBody = ({
         ))}
         <Text> </Text>
         <Text color="gray">↑/↓ move · ↵ run · Esc close</Text>
+      </Overlay>
+    )
+  }
+  if (overlay === "trigger" && trigger) {
+    const { job, form } = trigger
+    const refused = form?.refused ?? []
+    if (form && !triggerReady) {
+      // No border: the command is there to be selected with the mouse.
+      return (
+        <Box width={cols} height={rows} flexDirection="column" padding={1}>
+          <Text color="yellow" bold wrap="truncate">
+            Not triggered: {showText(job)}
+          </Text>
+          <Text> </Text>
+          {triggerFits ? null : (
+            <Text>
+              Its values do not fit on this screen, so check them first.
+            </Text>
+          )}
+          {refused
+            .slice(0, Math.max(1, rows - 14))
+            .map(({ name, reason }, i) => (
+              <Text key={i} wrap="truncate">
+                {chalk.cyan(showText(name))} {reason}
+              </Text>
+            ))}
+          <Text> </Text>
+          <Text>
+            {refused.some(({ needsValue }) => needsValue)
+              ? "Put your values in this command. Jenkins fills in the other defaults:"
+              : "This command starts it with the defaults Jenkins holds:"}
+          </Text>
+          <Text> </Text>
+          {triggerCommand(job, form).map((line, i) => (
+            <Text key={i} color="green">
+              {line}
+            </Text>
+          ))}
+          <Text> </Text>
+          <Text color="gray">Esc close</Text>
+        </Box>
+      )
+    }
+    return (
+      <Overlay title="Trigger" color="red" width={cols} height={rows}>
+        <Text bold>Trigger a new build of {showText(job)}?</Text>
+        {triggerRows.length ? <Text> </Text> : null}
+        {triggerRows.map((row, i) => (
+          <Text key={i}>{row}</Text>
+        ))}
+        <Text> </Text>
+        {form ? (
+          <Text color="gray">
+            {triggerRows.length ? "y start with these values" : "y start"} ·
+            n/Esc cancel
+          </Text>
+        ) : (
+          <OverlayStatus status="Reading its parameters…" busy />
+        )}
       </Overlay>
     )
   }
