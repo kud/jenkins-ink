@@ -4,6 +4,19 @@ All notable changes to this project are documented here.
 
 ---
 
+## 0.8.0 — 2026-12-16
+
+### Highlights
+
+- **`T` works on jobs with parameters.** It lists every parameter with its default value, and only `y` starts the build, with exactly the values shown. Before, the parameters were not sent. ([72156ec](https://github.com/kud/jenkins-ink/commit/72156ec9e7d7bfeaac47942008871a705fd3fbe1))
+
+### Behaviour changes
+
+- `T` sends nothing when it cannot show every value: a parameter without a default, a password, a file, an unknown type, or a list too long for the screen. It says why and shows the `jenkins trigger` command to run instead. ([72156ec](https://github.com/kud/jenkins-ink/commit/72156ec9e7d7bfeaac47942008871a705fd3fbe1))
+- The question before a trigger is now a panel instead of a footer line, for jobs without parameters too. ([72156ec](https://github.com/kud/jenkins-ink/commit/72156ec9e7d7bfeaac47942008871a705fd3fbe1))
+
+---
+
 ## 0.7.0 — 2026-12-16
 
 ### Highlights
