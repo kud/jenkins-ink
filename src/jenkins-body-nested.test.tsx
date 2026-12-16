@@ -2,7 +2,12 @@ import { readFileSync, writeFileSync } from "node:fs"
 import React from "react"
 import { afterEach, describe, it, expect, vi } from "vitest"
 import { cleanup, render } from "ink-testing-library"
-import type { JenkinsBuild, JenkinsClient, JenkinsJob } from "@kud/jenkins"
+import type {
+  JenkinsBuild,
+  JenkinsClient,
+  JenkinsJob,
+  JenkinsParameterDefinition,
+} from "@kud/jenkins"
 import { JenkinsBody } from "./jenkins-body.js"
 
 // See test-setup.ts: the opener is always a fake one that writes here.
@@ -34,7 +39,7 @@ const mount = ({
   ...props
 }: {
   building?: boolean
-  parameters?: { name: string }[]
+  parameters?: JenkinsParameterDefinition[]
   url?: string
   load?: (onBatch: (list: JenkinsJob[]) => void) => Promise<void>
   preselectJob?: string
@@ -72,6 +77,7 @@ const mount = ({
     getStepLog: vi.fn(async () => "step text"),
     stopBuild: vi.fn(async () => ({ stopped: true })),
     getJobParameters: vi.fn(async () => parameters),
+    triggerBuildWithParameters: vi.fn(async () => ({ queued: true })),
     triggerBuild: vi.fn(async () => ({ queued: true })),
   }
   const view = render(
@@ -96,6 +102,12 @@ const mount = ({
   }
   return { ...view, client, sees, press }
 }
+
+const string = (name: string, defaultValue?: string) => ({
+  name,
+  type: "StringParameterDefinition",
+  defaultValue,
+})
 
 const called = (mock: unknown, ...args: unknown[]) =>
   vi.waitFor(() => expect(mock).toHaveBeenLastCalledWith(...args), 4000)
@@ -137,6 +149,7 @@ describe("JenkinsBody with nested jobs", () => {
     )
     await press("T")
     await sees(`Trigger a new build of ${NESTED}?`)
+    await sees("y start")
     await press("y")
     await called(client.triggerBuild, NESTED)
     await press("x")
@@ -145,16 +158,131 @@ describe("JenkinsBody with nested jobs", () => {
     await called(client.stopBuild, NESTED, 7)
   })
 
-  it("does not trigger a job that needs parameters", async () => {
+  it("sends exactly the parameter values it shows", async () => {
     const { client, press, sees } = mount({
       preselectJob: NESTED,
-      parameters: [{ name: "REGION" }],
+      parameters: [
+        string("REGION", "eu west"),
+        string("NOTE", ""),
+        {
+          name: "DRY",
+          type: "BooleanParameterDefinition",
+          defaultValue: false,
+        },
+        {
+          name: "SIZE",
+          type: "ChoiceParameterDefinition",
+          defaultValue: "small",
+          choices: ["small", "large"],
+        },
+      ],
     })
     await called(client.getConsoleText, NESTED, 7)
-    await press("T", "y")
-    await sees("Not triggered")
-    expect(client.getJobParameters).toHaveBeenCalledWith(NESTED)
+    await press("T")
+    await sees("REGION = eu west")
+    await sees('NOTE = ""')
+    await sees("DRY = false")
+    await sees("SIZE = small")
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
+    await press("y")
+    await called(client.triggerBuildWithParameters, NESTED, {
+      REGION: "eu west",
+      NOTE: "",
+      DRY: "false",
+      SIZE: "small",
+    })
+    expect(client.triggerBuildWithParameters).toHaveBeenCalledTimes(1)
     expect(client.triggerBuild).not.toHaveBeenCalled()
+  })
+
+  it.each(["n", ESC])("sends nothing after %j", async (key) => {
+    const { client, press, sees } = mount({
+      preselectJob: NESTED,
+      parameters: [string("REGION", "eu")],
+    })
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T")
+    await sees("REGION = eu")
+    await press(key)
+    await sees("Not trigg")
+    await press("y")
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
+  })
+
+  it("ignores a `y` typed before the values are on screen", async () => {
+    let answer = (_: JenkinsParameterDefinition[]) => {}
+    const { client, press, sees } = mount({ preselectJob: NESTED })
+    client.getJobParameters.mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    )
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T", "y")
+    await sees("Reading its parameters")
+    answer([string("REGION", "eu")])
+    await sees("REGION = eu")
+    expect(client.triggerBuild).not.toHaveBeenCalled()
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
+  })
+
+  it("drops parameters that arrive after the question was closed", async () => {
+    let answer = (_: JenkinsParameterDefinition[]) => {}
+    const { client, press, sees } = mount({ preselectJob: NESTED })
+    client.getJobParameters.mockReturnValue(
+      new Promise((resolve) => (answer = resolve)),
+    )
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T", ESC)
+    await sees("Not trigg")
+    answer([string("REGION", "eu")])
+    await press("y")
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
+  })
+
+  it("triggers nothing when the parameters cannot be read", async () => {
+    const { client, press, sees } = mount({ preselectJob: NESTED })
+    client.getJobParameters.mockRejectedValue(new Error("no answer"))
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T")
+    await sees("Not triggered")
+    await press("y")
+    expect(client.triggerBuild).not.toHaveBeenCalled()
+  })
+
+  it("shows the command instead when a value is missing or hidden", async () => {
+    const { client, press, sees, lastFrame } = mount({
+      preselectJob: NESTED,
+      parameters: [
+        string("REGION", undefined),
+        string("SIZE", "shown-nowhere"),
+        {
+          name: "TOKEN",
+          type: "PasswordParameterDefinition",
+          defaultValue: "hunter2",
+        },
+      ],
+    })
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T")
+    await sees("REGION no default value")
+    await sees("TOKEN a password")
+    await sees(`jenkins trigger '${NESTED}' --defaults`)
+    await sees("--param 'REGION=VALUE'")
+    expect(lastFrame()).not.toMatch(/hunter2|shown-nowhere|TOKEN=/)
+    await press("y")
+    expect(client.triggerBuild).not.toHaveBeenCalled()
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
+  })
+
+  it("refuses values that do not fit on the screen", async () => {
+    const { client, press, sees } = mount({
+      preselectJob: NESTED,
+      parameters: Array.from({ length: 60 }, (_, i) => string(`P${i}`, "x")),
+    })
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T")
+    await sees("do not fit on this screen")
+    await press("y")
+    expect(client.triggerBuildWithParameters).not.toHaveBeenCalled()
   })
 
   it("keeps to the job in the question when the list changes under it", async () => {
