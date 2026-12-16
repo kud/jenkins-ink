@@ -4,6 +4,33 @@ All notable changes to this project are documented here.
 
 ---
 
+## 0.7.0 — 2026-12-16
+
+### Highlights
+
+- **The explorer refreshes by itself while the selected build is running**, and stops when it ends. Your job, build and scroll position stay where they are. `t` still turns it on or off. Hosts make more requests while a running build is shown. ([0668ecb](https://github.com/kud/jenkins-ink/commit/0668ecbfbe0587a9f7db3e39bb271d4d3ba13339))
+
+### Fixes
+
+- **Actions on a job inside a folder could hit another job with the same short name.** With `acme/api-gateway/main` selected, `T` and `x` could trigger or abort the top-level `main`, and the panes showed its builds and logs. Every request now uses the full path, and the confirmation names the job. ([2d86418](https://github.com/kud/jenkins-ink/commit/2d86418fe2917753a18487c4c7083380976ea67d))
+- `preselectJob` now matches the full job name; a bare last segment no longer selects a job inside a folder. ([2d86418](https://github.com/kud/jenkins-ink/commit/2d86418fe2917753a18487c4c7083380976ea67d))
+- Large logs no longer freeze the keyboard: a 50,000-line log answers keys at once. ([2cf446b](https://github.com/kud/jenkins-ink/commit/2cf446bfa262cfd2b740fc1f422ea579ef29d303))
+- Wrapped log lines no longer lose up to seven characters beside line numbers. ([866fbde](https://github.com/kud/jenkins-ink/commit/866fbde1c0fc4b1ac84da4326b8a6d64590fc50f))
+- The panes say they are loading, instead of "Select a job", until the jobs arrive. ([0b321bf](https://github.com/kud/jenkins-ink/commit/0b321bfae06d7086bfdc7d8c96b6a30acd1a9697))
+
+### Security
+
+- Opening the browser no longer goes through a shell, and downloading an artifact refuses a name that contains a path and never overwrites a file. ([539a3a0](https://github.com/kud/jenkins-ink/commit/539a3a04de23145cc2e9d5cfa73363c70b484ef8))
+
+<details>
+<summary>Internal (3 commits)</summary>
+
+- Moved development to Ink 8, documented the components, and added a shared leak check. ([e797390](https://github.com/kud/jenkins-ink/commit/e797390c391af95c19181b8a1ce5ffdea66d2f04), [c5f6ed7](https://github.com/kud/jenkins-ink/commit/c5f6ed7dc5025a67cb59ad595b22cb256ec88981), [f138395](https://github.com/kud/jenkins-ink/commit/f1383950975e972f77bedf4698173b11f3ae7eda))
+
+</details>
+
+---
+
 ## 0.6.0 — 2026-11-09
 
 ### Highlights
