@@ -1056,6 +1056,13 @@ export const JenkinsBody = ({
     } else if (c.action === "trigger") {
       setStatus(chalk.yellow(`Triggering ${c.job}…`))
       try {
+        // There is nowhere to type values here, so do not guess them.
+        const parameters = await client.getJobParameters(c.job)
+        if (parameters.length) {
+          const names = parameters.map((p) => p.name).join(", ")
+          setStatus(chalk.yellow(`Not triggered, needs parameters: ${names}`))
+          return
+        }
         await client.triggerBuild(c.job)
         setStatus(chalk.green("Build queued"))
         // Give Jenkins a moment to register the build, then move to it.

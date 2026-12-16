@@ -28,11 +28,13 @@ const jobs: JenkinsJob[] = [
 
 const mount = ({
   building = false,
+  parameters = [],
   url,
   load,
   ...props
 }: {
   building?: boolean
+  parameters?: { name: string }[]
   url?: string
   load?: (onBatch: (list: JenkinsJob[]) => void) => Promise<void>
   preselectJob?: string
@@ -69,6 +71,7 @@ const mount = ({
     })),
     getStepLog: vi.fn(async () => "step text"),
     stopBuild: vi.fn(async () => ({ stopped: true })),
+    getJobParameters: vi.fn(async () => parameters),
     triggerBuild: vi.fn(async () => ({ queued: true })),
   }
   const view = render(
@@ -140,6 +143,18 @@ describe("JenkinsBody with nested jobs", () => {
     await sees(`Abort running build #7 of ${NESTED}?`)
     await press("y")
     await called(client.stopBuild, NESTED, 7)
+  })
+
+  it("does not trigger a job that needs parameters", async () => {
+    const { client, press, sees } = mount({
+      preselectJob: NESTED,
+      parameters: [{ name: "REGION" }],
+    })
+    await called(client.getConsoleText, NESTED, 7)
+    await press("T", "y")
+    await sees("Not triggered")
+    expect(client.getJobParameters).toHaveBeenCalledWith(NESTED)
+    expect(client.triggerBuild).not.toHaveBeenCalled()
   })
 
   it("keeps to the job in the question when the list changes under it", async () => {
