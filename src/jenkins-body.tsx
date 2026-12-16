@@ -8,9 +8,6 @@ import {
 } from "react"
 import { Box, Text, useInput, useWindowSize } from "ink"
 import chalk from "chalk"
-import { exec } from "node:child_process"
-import { writeFileSync } from "node:fs"
-import { resolve } from "node:path"
 import {
   jobPath,
   type JenkinsClient,
@@ -38,6 +35,7 @@ import {
 } from "./lib/log-window.js"
 import { Overlay, StatusBar } from "./components/chrome.js"
 import { FilterBar, Panel, Spinner, useFilterMode } from "@kud/ink-ui"
+import { openInBrowser, saveArtifact } from "./lib/host.js"
 import { BuildInfo } from "./components/build-info.js"
 import { BuildList } from "./components/build-list.js"
 import { JobList } from "./components/job-list.js"
@@ -105,7 +103,6 @@ const sameJob = (a: string | null, b: string | null) =>
 
 // The job's path on the web. A build's own URL is the better source: in a typed
 // "repo/feature/login", only Jenkins knows which slashes belong to the branch.
-// Its segments are encoded again because the result reaches a shell.
 const webPath = (job: string, build: JenkinsBuild | null): string => {
   const { url } = (build ?? {}) as { url?: string }
   const at = url?.indexOf("/job/") ?? -1
@@ -115,7 +112,6 @@ const webPath = (job: string, build: JenkinsBuild | null): string => {
     .split("/")
     .filter(Boolean)
     .slice(0, -1) // the build number
-    .map((segment) => encodeURIComponent(decodeURIComponent(segment)))
     .join("/")
 }
 
@@ -139,16 +135,6 @@ const buildState = (b: JenkinsBuild) =>
 const useTermSize = () => {
   const { columns, rows } = useWindowSize()
   return { cols: columns || 80, rows: rows || 24 }
-}
-
-const openInBrowser = (url: string) => {
-  const opener =
-    process.platform === "darwin"
-      ? "open"
-      : process.platform === "win32"
-        ? "start"
-        : "xdg-open"
-  exec(`${opener} "${url}"`)
 }
 
 // ink-ui's FilterBar, held to one row: the panes are narrow, and a term long
@@ -807,12 +793,16 @@ export const JenkinsBody = ({
       return
     }
     const base = client.baseUrl.replace(/\/$/, "")
+    const open = (url: string) =>
+      openInBrowser(url, () =>
+        setStatus(chalk.red("No browser could be opened")),
+      )
     const page = `${base}/${webPath(currentJob, selectedBuild)}/`
     if (focus === "builds" && selectedBuild) {
-      openInBrowser(`${page}${selectedBuild.number}/`)
+      open(`${page}${selectedBuild.number}/`)
       setStatus(`Opening build #${selectedBuild.number}…`)
     } else {
-      openInBrowser(page)
+      open(page)
       setStatus(`Opening ${currentJob}…`)
     }
   }
@@ -940,8 +930,7 @@ export const JenkinsBody = ({
         selectedBuild.number,
         art.relativePath,
       )
-      const out = resolve(process.cwd(), art.fileName)
-      writeFileSync(out, buf)
+      saveArtifact(process.cwd(), art.fileName, buf)
       setStatus(chalk.green(`Saved ${art.fileName}`))
     } catch (e) {
       setStatus(chalk.red(`Download error: ${(e as Error).message}`))
