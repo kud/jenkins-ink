@@ -109,10 +109,15 @@ describe("JenkinsBody job filter", () => {
     expect(jobsPane(lastFrame())).toContain("/ w▏")
   })
 
-  it("clears on esc while typing", async () => {
+  it("keeps the filter on esc while typing, and clears it on the next", async () => {
     const { stdin, lastFrame, lastFocus } = mount()
     await delay()
     await press(stdin, "/", "w", ESC)
+    const kept = jobsPane(lastFrame())
+    expect(kept).toContain("/ w")
+    expect(kept).not.toContain("api")
+    expect(lastFocus()).toEqual({ layer: true, typing: false })
+    await press(stdin, ESC)
     const pane = jobsPane(lastFrame())
     expect(pane).not.toContain("/ ")
     expect(pane).toContain("api")

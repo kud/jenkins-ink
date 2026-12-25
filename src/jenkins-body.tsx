@@ -290,8 +290,8 @@ export const JenkinsBody = ({
   const abortRef = useRef<AbortController | null>(null)
 
   // The two list filters, vim's way (ink-ui's `useFilterMode`): `/` types into
-  // the focused list's filter and it narrows live, `↵` keeps it and hands the
-  // letters back as hotkeys, `/` again edits it, `esc` clears it. Only the
+  // the focused list's filter and it narrows live, `↵` or `esc` keeps it and hands
+  // the letters back as hotkeys, `/` again edits it, `esc` then clears it. Only the
   // focused list's hook listens, so `/` on the logs pane stays the log search.
   const filterKeysFree = overlay === null && confirm === null && mode === null
   const resetJobSel = useCallback(() => setJobKey(null), [])
