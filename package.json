@@ -30,15 +30,15 @@
     "react": ">=19"
   },
   "dependencies": {
-    "@kud/ink-ui": "0.31.0",
+    "@kud/ink-ui": "0.50.1",
     "chalk": "5.6.2",
-    "highlight.js": "11.11.1",
+    "highlight.js": "11.13.0",
     "wrap-ansi": "10.0.0"
   },
   "devDependencies": {
     "@kud/jenkins": "2.11.0",
     "@types/node": "22.20.1",
-    "@types/react": "19.3.0",
+    "@types/react": "19.3.4",
     "ink": "8.0.0",
     "ink-testing-library": "4.0.0",
     "react": "19.3.1",
